@@ -63,18 +63,17 @@ function buildNativeReviewTarget(target) {
   return null;
 }
 
-function validateNativeReviewRequest(target, focusText) {
-  if (focusText.trim()) {
-    throw new Error(
-      `\`/codex:review\` now maps directly to the built-in reviewer and does not support custom focus text. Retry with \`/codex:adversarial-review ${focusText.trim()}\` for focused review instructions.`
-    );
-  }
+// Rows 3-4 of spec §3.3: focus text on `/codex:review` selects the adversarial
+// reviewer, because the built-in reviewer takes a diff target and no instructions.
+export const REVIEW_FOCUS_NOTICE = "Focus text given: running the adversarial reviewer (the built-in reviewer accepts no instructions).";
 
+// Focus text never reaches the built-in reviewer: the handler routes it to the
+// adversarial one. What is left to check is that the target maps.
+function validateNativeReviewRequest(target) {
   const nativeTarget = buildNativeReviewTarget(target);
   if (!nativeTarget) {
     throw new Error("This `/codex:review` target is not supported by the built-in reviewer. Retry with `/codex:adversarial-review` for custom targeting.");
   }
-
   return nativeTarget;
 }
 
@@ -88,15 +87,21 @@ async function executeReviewRun(request) {
   });
   const focusText = request.focusText?.trim() ?? "";
   const reviewName = request.reviewName ?? "Review";
+  const notice = request.notice ?? null;
+  // Goes to the job log (the foreground reporter also echoes it on stderr as
+  // `[codex] …`; stdout gets it as the first line of `rendered` below).
+  if (notice) {
+    request.onProgress?.(notice);
+  }
   if (reviewName === "Review") {
-    const reviewTarget = validateNativeReviewRequest(target, focusText);
+    const reviewTarget = validateNativeReviewRequest(target);
     const result = await runAppServerReview(request.cwd, {
       target: reviewTarget,
       model: request.model,
       effort: request.effort,
       config: request.config,
       turnTimeoutMs: request.turnTimeoutMs,
-      threadName: buildReviewThreadName(reviewName, focusText || target.label),
+      threadName: buildReviewThreadName(reviewName, target.label),
       onProgress: request.onProgress
     });
     const payload = {
@@ -163,6 +168,7 @@ async function executeReviewRun(request) {
   }
   const payload = {
     review: reviewName,
+    ...(notice ? { notice } : {}),
     target,
     threadId: result.threadId,
     context: {
@@ -189,17 +195,24 @@ async function executeReviewRun(request) {
     resolved: result.resolved,
     appServerExited: result.appServerExited,
     payload,
-    rendered: renderReviewResult(parsed, {
-      reviewLabel: reviewName,
-      targetLabel: context.target.label,
-      reasoningSummary: result.reasoningSummary
-    }),
+    rendered: prependNotice(
+      renderReviewResult(parsed, {
+        reviewLabel: reviewName,
+        targetLabel: context.target.label,
+        reasoningSummary: result.reasoningSummary
+      }),
+      notice
+    ),
     errorMessage: result.error?.message ?? null,
     summary: parsed.parsed?.summary ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
     jobTitle: `Codex ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label
   };
+}
+
+function prependNotice(rendered, notice) {
+  return notice ? `${notice}\n\n${rendered}` : rendered;
 }
 
 function buildReviewJobMetadata(reviewName, target) {
@@ -228,53 +241,64 @@ export async function handleReviewCommand(argv, config) {
     return;
   }
 
+  // Spec §3.3 Dispatch: everything is validated before any job record, request
+  // file or codex start, in this order.
+  // 1. flag conflict
+  if (options.wait && options.background) {
+    throw new Error("Choose either --wait or --background.");
+  }
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
+  // 2. model and effort
   const model = normalizeRequestedModel(options.model);
   const effort = normalizeReasoningEffort(options.effort, model);
+  // 3. --config and --turn-timeout-ms
   const configOverrides = parseConfigOverrides(options.config);
   const turnTimeoutMs = parseTimeoutOption(options["turn-timeout-ms"], "--turn-timeout-ms");
+  // 4. git repository, scope, --base
+  const target = resolveReviewTarget(cwd, { base: options.base, scope: options.scope });
+  // 5. codex (before 1.5.0 this ran inside the run and left a failed record)
+  ensureCodexAvailable(cwd);
+  // 6. the reviewer and, for the built-in one, its target
   const focusText = positionals.join(" ").trim();
-  const target = resolveReviewTarget(cwd, {
-    base: options.base,
-    scope: options.scope
-  });
+  const reviewName = config.reviewName === "Review" && focusText ? "Adversarial Review" : config.reviewName;
+  const notice = reviewName === config.reviewName ? null : REVIEW_FOCUS_NOTICE;
+  if (reviewName === "Review") {
+    validateNativeReviewRequest(target);
+  }
 
-  config.validateRequest?.(target, focusText);
-  const metadata = buildReviewJobMetadata(config.reviewName, target);
-  const job = createCompanionJob({
-    prefix: "review",
-    kind: metadata.kind,
-    title: metadata.title,
-    workspaceRoot,
-    jobClass: "review",
-    summary: metadata.summary,
-    // A `--background` review is dispatched (under `nohup`/`&`) to outlive the
-    // session that started it, so its record has to outlive it too.
-    background: Boolean(options.background)
-  });
-  await runForegroundCommand(
-    job,
-    (progress) =>
-      executeReviewRun({
-        cwd,
-        base: options.base,
-        scope: options.scope,
-        model,
-        effort,
-        config: configOverrides,
-        focusText,
-        reviewName: config.reviewName,
-        turnTimeoutMs,
-        onProgress: progress
-      }),
-    { json: options.json }
-  );
+  const metadata = buildReviewJobMetadata(reviewName, target);
+  const job = {
+    ...createCompanionJob({
+      prefix: "review",
+      kind: metadata.kind,
+      title: metadata.title,
+      workspaceRoot,
+      jobClass: "review",
+      summary: metadata.summary,
+      // Until the companion detaches `--background` itself (S3b.3) the run stays
+      // here; the record still has to outlive the dispatching session.
+      background: Boolean(options.background)
+    }),
+    // Top level so `status` shows it: the status summary drops `request`.
+    focusText: focusText || null
+  };
+  const request = {
+    cwd,
+    base: options.base ?? null,
+    scope: options.scope ?? null,
+    model,
+    effort,
+    config: configOverrides,
+    focusText,
+    reviewName,
+    notice,
+    turnTimeoutMs,
+    jobId: job.id
+  };
+  await runForegroundCommand(job, (progress) => executeReviewRun({ ...request, onProgress: progress }), { json: options.json });
 }
 
 export async function handleReview(argv) {
-  return handleReviewCommand(argv, {
-    reviewName: "Review",
-    validateRequest: validateNativeReviewRequest
-  });
+  return handleReviewCommand(argv, { reviewName: "Review" });
 }

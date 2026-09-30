@@ -7,6 +7,7 @@ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import {
   FAKE_RESOLVED_SETTINGS,
   initGitRepo,
+  IS_WIN,
   makeTempDir,
   readJobRecord,
   readStateIndex,
@@ -15,6 +16,21 @@ import {
   seededRepo
 } from "./helpers.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+
+const REVIEW_FOCUS_NOTICE = "Focus text given: running the adversarial reviewer (the built-in reviewer accepts no instructions).";
+
+// The job index as the companion left it, or [] when no command wrote one.
+function reviewJobsInIndex(repo) {
+  const stateFile = path.join(resolveStateDir(repo), "state.json");
+  return fs.existsSync(stateFile) ? readStateIndex(repo).jobs : [];
+}
+
+// A codex on PATH whose `--version` fails, so getCodexAvailability reports it
+// unavailable. The .cmd shim of the fake stays, so this works on Windows too.
+function installBrokenCodex(binDir) {
+  installFakeCodex(binDir);
+  fs.writeFileSync(path.join(binDir, IS_WIN ? "codex.cjs" : "codex"), "#!/usr/bin/env node\nprocess.exit(1);\n");
+}
 
 
 test("review renders a no-findings result from app-server review/start", () => {
@@ -37,6 +53,8 @@ test("review renders a no-findings result from app-server review/start", () => {
   assert.match(result.stdout, /Reviewed uncommitted changes/);
   assert.match(result.stdout, /No material issues found/);
   assert.deepEqual(readJobRecord(repo).resolved, FAKE_RESOLVED_SETTINGS);
+  const record = readJobRecord(repo);
+  assert.deepEqual([record.kind, record.title, record.focusText], ["review", "Codex Review", null], "every review record carries focusText");
 });
 
 test("review accepts the quoted raw argument style for built-in base-branch review", () => {
@@ -217,24 +235,43 @@ test("adversarial review resolves model aliases the same way task does", () => {
   assert.equal(fakeState.lastThreadStart.model, "gpt-5.3-codex-spark");
 });
 
-test("review rejects focus text because it is native-review only", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
+test("review with focus text runs the adversarial reviewer and says so first", () => {
+  const repo = seededRepo();
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir();
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
 
   const result = run(process.execPath, [SCRIPT, "review", "--scope working-tree focus on auth"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
 
-  assert.equal(result.status > 0, true);
-  assert.match(result.stderr, /does not support custom focus text/i);
-  assert.match(result.stderr, /\/codex:adversarial-review focus on auth/i);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.split("\n")[0], REVIEW_FOCUS_NOTICE);
+  assert.match(result.stdout, /# Codex Adversarial Review/);
+  assert.match(result.stdout, /Missing empty-state guard/);
+  const prompt = JSON.parse(fs.readFileSync(statePath, "utf8")).lastTurnStart.prompt;
+  assert.match(prompt, /adversarial software review/);
+  assert.match(prompt, /focus on auth/);
+  const record = readJobRecord(repo);
+  assert.deepEqual(
+    [record.kind, record.title, record.jobClass, record.focusText],
+    ["adversarial-review", "Codex Adversarial Review", "review", "focus on auth"]
+  );
+  assert.ok(record.rendered.startsWith(`${REVIEW_FOCUS_NOTICE}\n\n# Codex Adversarial Review`), record.rendered);
+  assert.equal(record.result.notice, REVIEW_FOCUS_NOTICE);
+  assert.ok(fs.readFileSync(record.logFile, "utf8").includes(REVIEW_FOCUS_NOTICE), "the notice is in the job log");
+
+  const json = run(process.execPath, [SCRIPT, "review", "--json", "tighten", "the", "auth", "checks"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(json.status, 0, json.stderr);
+  const payload = JSON.parse(json.stdout);
+  assert.equal(payload.review, "Adversarial Review");
+  assert.equal(payload.notice, REVIEW_FOCUS_NOTICE);
+  assert.equal(readJobRecord(repo).focusText, "tighten the auth checks");
 });
 
 test("review rejects staged-only scope because it is native-review only", () => {
@@ -514,4 +551,37 @@ test("review and adversarial-review persist named threads that --resume-last nev
   const resume = run(process.execPath, [SCRIPT, "task", "--resume-last", "follow up"], { cwd: repo, env });
   assert.notEqual(resume.status, 0, resume.stdout);
   assert.match(resume.stderr, /No previous Codex task thread was found for this repository\./);
+});
+
+test("review and adversarial-review refuse --wait with --background before anything else", () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  for (const command of ["review", "adversarial-review"]) {
+    // --effort bogus would fail step 2: the flag conflict is step 1.
+    const result = run(process.execPath, [SCRIPT, command, "--wait", "--background", "--effort", "bogus"], {
+      cwd: repo,
+      env: buildEnv(binDir)
+    });
+    assert.equal(result.status, 1, `${command}: ${result.stdout}`);
+    assert.match(result.stderr, /Choose either --wait or --background\./, command);
+  }
+  assert.deepEqual(reviewJobsInIndex(repo), []);
+  assert.equal(fs.existsSync(path.join(binDir, "fake-codex-state.json")), false, "no app-server was started");
+});
+
+test("review checks the target, then Codex, before it records a job", () => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir();
+  installBrokenCodex(binDir);
+  for (const command of ["review", "adversarial-review"]) {
+    const scope = run(process.execPath, [SCRIPT, command, "--scope", "staged"], { cwd: repo, env: buildEnv(binDir) });
+    assert.equal(scope.status, 1, command);
+    assert.match(scope.stderr, /Unsupported review scope "staged"/, `${command}: the target is checked before Codex`);
+    const missing = run(process.execPath, [SCRIPT, command], { cwd: repo, env: buildEnv(binDir) });
+    assert.equal(missing.status, 1, command);
+    assert.match(missing.stderr, /Codex CLI is not installed or is missing required runtime support/, command);
+  }
+  assert.deepEqual(reviewJobsInIndex(repo), [], "no failed record is left behind");
 });

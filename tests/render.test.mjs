@@ -80,3 +80,14 @@ test("looksLikeVerificationCommand: test runners yes, plain shell no", () => {
   for (const command of ["npm test", "pytest -q", "tsc"]) assert.equal(looksLikeVerificationCommand(command), true, command);
   for (const command of ["git status", "ls -la"]) assert.equal(looksLikeVerificationCommand(command), false, command);
 });
+
+test("renderJobStatusReport shows a review's focus text on one shortened line after the summary", () => {
+  const base = { id: "review-1", status: "completed", kindLabel: "adversarial-review", title: "Codex Adversarial Review", summary: "Adversarial Review working tree diff" };
+  const focusText = `check the auth path\n${"x".repeat(200)}`;
+  const lines = renderJobStatusReport({ ...base, focusText }).split("\n");
+  const focusLine = `  Focus: ${shorten(focusText, 96)}`;
+  assert.ok(lines.includes(focusLine), lines.join("\n"));
+  assert.equal(lines.indexOf(focusLine), lines.indexOf(`  Summary: ${base.summary}`) + 1);
+  assert.doesNotMatch(renderJobStatusReport({ ...base, focusText: null }), /Focus:/);
+  assert.doesNotMatch(renderJobStatusReport(base), /Focus:/, "records from before 1.5.0 have no focusText");
+});
