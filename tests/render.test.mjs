@@ -91,3 +91,13 @@ test("renderJobStatusReport shows a review's focus text on one shortened line af
   assert.doesNotMatch(renderJobStatusReport({ ...base, focusText: null }), /Focus:/);
   assert.doesNotMatch(renderJobStatusReport(base), /Focus:/, "records from before 1.5.0 have no focusText");
 });
+
+test("renderStoredJobResult prints a 1.5.0 built-in review's rendered text and a pre-1.5.0 one's bare stdout", () => {
+  const job = { id: "review-9", status: "completed", title: "Codex Review", jobClass: "review", threadId: null };
+  const rendered = "# Codex Review\n\nTarget: working tree diff\n\nReviewed uncommitted changes.\n";
+  const codex = { status: 0, stderr: "", stdout: "Reviewed uncommitted changes." };
+  const current = { rendered, result: { review: "Review", codex, result: null, rawOutput: codex.stdout, parseError: "The built-in reviewer returns prose, not the review-output schema; use adversarial-review (or /codex:review with focus text) for structured findings." } };
+  assert.equal(renderStoredJobResult(job, current), rendered);
+  const legacy = { rendered, result: { review: "Review", codex } };
+  assert.equal(renderStoredJobResult(job, legacy), "Reviewed uncommitted changes.\n");
+});

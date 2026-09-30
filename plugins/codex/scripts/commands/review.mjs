@@ -67,6 +67,12 @@ function buildNativeReviewTarget(target) {
 // reviewer, because the built-in reviewer takes a diff target and no instructions.
 export const REVIEW_FOCUS_NOTICE = "Focus text given: running the adversarial reviewer (the built-in reviewer accepts no instructions).";
 
+// #679: `exitedReviewMode` carries only a string (lib/codex.mjs `recordItem`), so
+// a schema-shaped result would be a guess. The payload says so in the same keys
+// the adversarial reviewer fills.
+export const BUILTIN_REVIEW_PARSE_ERROR =
+  "The built-in reviewer returns prose, not the review-output schema; use adversarial-review (or /codex:review with focus text) for structured findings.";
+
 // Focus text never reaches the built-in reviewer: the handler routes it to the
 // adversarial one. What is left to check is that the target maps.
 function validateNativeReviewRequest(target) {
@@ -114,7 +120,10 @@ async function executeReviewRun(request) {
         stderr: result.stderr,
         stdout: result.reviewText,
         reasoning: result.reasoningSummary
-      }
+      },
+      result: null,
+      rawOutput: result.reviewText,
+      parseError: BUILTIN_REVIEW_PARSE_ERROR
     };
     const rendered = renderNativeReviewResult(
       {

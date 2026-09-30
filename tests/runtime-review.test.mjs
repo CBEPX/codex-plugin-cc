@@ -585,3 +585,41 @@ test("review checks the target, then Codex, before it records a job", () => {
   }
   assert.deepEqual(reviewJobsInIndex(repo), [], "no failed record is left behind");
 });
+
+test("review --json marks the built-in reviewer's prose as unstructured, and result prints the rendered review", () => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+
+  const reviewed = run(process.execPath, [SCRIPT, "review", "--json"], { cwd: repo, env: buildEnv(binDir) });
+
+  assert.equal(reviewed.status, 0, reviewed.stderr);
+  const payload = JSON.parse(reviewed.stdout);
+  assert.equal(payload.result, null);
+  assert.match(payload.rawOutput, /Reviewed uncommitted changes\.\nNo material issues found\./);
+  assert.equal(
+    payload.parseError,
+    "The built-in reviewer returns prose, not the review-output schema; use adversarial-review (or /codex:review with focus text) for structured findings."
+  );
+  const { id } = readJobRecord(repo);
+  const shown = run(process.execPath, [SCRIPT, "result", id], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.ok(shown.stdout.startsWith("# Codex Review\n\nTarget: working tree diff\n\nReviewed uncommitted changes."), shown.stdout);
+});
+
+test("adversarial-review reports a bare null reply as an invalid review shape (#583)", () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const env = buildEnv(binDir, { FAKE_CODEX_REVIEW_ANSWER_TEXT: "null" });
+
+  const json = run(process.execPath, [SCRIPT, "adversarial-review", "--json"], { cwd: repo, env });
+
+  assert.equal(json.status, 0, json.stderr);
+  const payload = JSON.parse(json.stdout);
+  assert.equal(payload.result, null);
+  assert.equal(payload.parseError, "Invalid review shape: Expected a top-level JSON object.");
+  assert.equal(payload.rawOutput, "null");
+});

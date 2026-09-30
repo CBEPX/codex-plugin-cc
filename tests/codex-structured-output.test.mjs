@@ -8,7 +8,8 @@ const BODY = JSON.stringify(REVIEW);
 const TICKS = { ...REVIEW, summary: "use ``` fences" };
 
 // Recovery chain ported from cc-plugin-codex (#583): whole message, first fenced
-// block, first balanced object that parses. rawOutput is always the raw message.
+// block, then the first complete top-level {...} that parses (candidates inside a
+// broken outer { are not recovered). rawOutput is always the raw message.
 test("parseStructuredOutput recovers JSON from the whole message, a fenced block or embedded prose (#583)", () => {
   const rows = [
     ["bare", BODY, REVIEW],
