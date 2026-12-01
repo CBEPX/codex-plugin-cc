@@ -253,7 +253,7 @@ export async function handleTask(argv) {
   const awaitTimeoutMs = parseTimeoutOption(options["await-timeout-ms"], "--await-timeout-ms");
   const turnTimeoutMs = parseTimeoutOption(options["turn-timeout-ms"], "--turn-timeout-ms");
 
-  const model = await normalizeRequestedModel(options.model, resumeLast ? null : workspaceRoot, configOverrides);
+  const model = await normalizeRequestedModel(options.model, workspaceRoot, configOverrides);
   const effort = normalizeReasoningEffort(options.effort, model);
 
   const prompt = readTaskPrompt(cwd, options, positionals);

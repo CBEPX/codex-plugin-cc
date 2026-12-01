@@ -1554,7 +1554,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       touchedFiles: collectTouchedFiles(turnState.fileChanges),
       commandExecutions: turnState.commandExecutions
     };
-  }, { disableBroker: Boolean(options.resumeThreadId) });
+  }, { disableBroker: Boolean(options.resumeThreadId) || (options.sandbox === "workspace-write" && resolveTurnTimeoutMs(options.turnTimeoutMs) > 0) });
 }
 
 export async function findLatestTaskThread(cwd) {

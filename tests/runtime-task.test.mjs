@@ -828,13 +828,13 @@ test("task --resume-last cold-resumes without a thread/resume model override", (
   const statePath = path.join(binDir, "fake-codex-state.json");
   installFakeCodex(binDir);
 
-  const first = run(process.execPath, [SCRIPT, "task", "--model", "sol", "--effort", "high", "first"], { cwd: repo, env: buildEnv(binDir) });
+  const first = run(process.execPath, [SCRIPT, "task", "--model", "sol", "--effort", "high", "first"], { cwd: repo, env: buildEnv(binDir, { FAKE_CODEX_DEFAULT_MODEL: "gpt-6.2-sol" }) });
   assert.equal(first.status, 0, first.stderr);
   const startsAfterFirst = JSON.parse(fs.readFileSync(statePath, "utf8")).appServerStarts;
 
-  const second = run(process.execPath, [SCRIPT, "task", "--resume-last", "--model", "sol", "--effort", "max", "again"], {
+  const second = run(process.execPath, [SCRIPT, "task", "--resume-last", "--model", "sol", "--effort", "high", "again"], {
     cwd: repo,
-    env: buildEnv(binDir)
+    env: buildEnv(binDir, { FAKE_CODEX_DEFAULT_MODEL: "gpt-6.2-sol" })
   });
   assert.equal(second.status, 0, second.stderr);
 
@@ -843,9 +843,9 @@ test("task --resume-last cold-resumes without a thread/resume model override", (
   // Codex restoring the thread's persisted model/provider/effort.
   assert.equal(fakeState.lastThreadResume.model, undefined);
   assert.equal(fakeState.lastThreadResume.config, null);
-  assert.equal(fakeState.appServerStarts, startsAfterFirst + 2, "cold resume and separate archive client");
-  assert.equal(fakeState.lastTurnStart.model, "gpt-6-sol");
-  assert.equal(fakeState.lastTurnStart.effort, "max");
+  assert.equal(fakeState.appServerStarts, startsAfterFirst + 3, "config probe, cold resume, and separate archive client");
+  assert.equal(fakeState.lastTurnStart.model, "gpt-6.2-sol");
+  assert.equal(fakeState.lastTurnStart.effort, "high");
 });
 
 test("task --background stores config overrides in the job request", () => {
@@ -1884,13 +1884,16 @@ test("task bounds a turn/start RPC that never answers", { timeout: 10000 }, () =
   const binDir = makeTempDir();
   installFakeCodex(binDir, "turn-start-silent");
   const env = buildEnv(binDir);
-  const result = run(process.execPath, [SCRIPT, "task", "--json", "--turn-timeout-ms", "200", "hello"], {
+  const result = run(process.execPath, [SCRIPT, "task", "--json", "--write", "--turn-timeout-ms", "200", "hello"], {
     cwd: repo,
     env,
     timeout: 4000
   });
   assert.equal(result.status, 1, result.error?.message ?? result.stderr);
   assert.match(result.stdout + result.stderr, /timed out after 200 ms/);
+  const job = readJobRecord(repo);
+  assert.equal(job.transport, "direct");
+  assert.equal(job.appServerExited, true);
 });
 
 
