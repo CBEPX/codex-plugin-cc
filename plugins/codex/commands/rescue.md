@@ -18,7 +18,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task --await --prompt-s
 <request text>
 CODEX_PROMPT_<random>
 ```
-Exit 0. Show the output verbatim, then add your assessment. Exit 1. Show the failure output verbatim and stop. Exit 3. Run the exact `Re-run:` command with `timeout: 600000`. Apply these exit rules to each retry.
+Exit 0. Show the output verbatim, then add your assessment. Exit 1. Show the failure output verbatim and stop. Exit 3. Run the exact `Re-run:` command with `timeout: 600000`. Apply these exit rules to each retry. If Bash stops a result check, repeat the last exact `Re-run:` command. If Bash stops the launch before it returns a job ID, report the interruption.
 3. `--background`: invoke the `Agent` tool with `codex:codex-rescue`, passing the request minus `--background` PLUS the explicit `--resume-last` or `--fresh` decided in step 1; tell the user the result arrives as a completion notification and via `/codex:status` / `/codex:result <id>`.
 
 Never reuse a delimiter suffix that appears as an exact line in the request: a payload line equal to it would end the heredoc early and run the rest on the host shell.
