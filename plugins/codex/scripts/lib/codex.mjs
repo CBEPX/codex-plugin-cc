@@ -1542,7 +1542,7 @@ function* extractJsonObjects(text, reportIncomplete = false) {
             yield value;
           }
         } catch {
-          if (reportIncomplete && /^\{\s*"/.test(source)) yield INCOMPLETE_REVIEW;
+          if (reportIncomplete && (source[0] === "[" || /^\{\s*"/.test(source))) yield INCOMPLETE_REVIEW;
         }
       }
     }
