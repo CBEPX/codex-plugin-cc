@@ -313,7 +313,7 @@ export async function runTrackedJob(job, runner, options = {}) {
 // it trusts, the index entry it rewrites, the artifacts it deletes — has to move
 // as one step, or a concurrent writer's prune can delete the files this just
 // wrote (or resurrect the ones it deleted).
-function markJobDead(workspaceRoot, jobSummary, errorMessage, lockWaitMs = undefined) {
+export function markJobDead(workspaceRoot, jobSummary, errorMessage, lockWaitMs = undefined) {
   return withStateLock(workspaceRoot, () => markJobDeadLocked(workspaceRoot, jobSummary, errorMessage), {
     waitMs: lockWaitMs
   });

@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.5.0 — Unreleased
+
+### Added
+- `status` and `result` take `--output <new-path>`: the complete JSON payload goes to a new file (an existing path, including a symlink, is refused; mode 0600 outside Windows) and stdout carries the receipt `{ outputFile, bytes, sha256 }`. The `status` list reports `totalJobs` and `omittedJobs`.
+- `/codex:review --background` and `/codex:adversarial-review --background` detach inside the companion and return at once with the job id (`{ jobId, status: "queued", title, summary, logFile }` with `--json`); the review is a tracked job for `/codex:status`, `/codex:result` and `/codex:cancel` and outlives the session (upstream #615, partly: there is still no wall-clock limit per job).
+- `/codex:review <focus text>` runs the adversarial reviewer and says so: `Focus text given: running the adversarial reviewer (the built-in reviewer accepts no instructions).` (upstream #522, parity only).
+- Review records carry `focusText`; `/codex:status <id>` shows it as a `Focus:` line.
+- Review threads are persisted and named `Codex Companion <Review|Adversarial Review>: <label>`, so `codex resume <session-id>` reopens them; `--resume-last` never picks one (upstream #529, PR #557).
+
+### Changed
+- **Compatibility:** `status` (list, `<id>`, `<id> --wait`) and a plain `result <id>` are bounded to 8192 bytes, as text and with `--json`. `status` is a summary without `request`, `result` and `rendered`; long strings and lists are shortened. A shortened view carries `truncated: true`, `omissions` and `nextStep` (`--json`) or ends with a `Truncated:` line and the next step (text). `result <id> --wait` and `task --await` print the full record as before. Callers that read large fields from `status --json` or `result --json` use `--output <new-path>`.
+- `/codex:result` shows a truncated result as a preview with the `Full output:` line; the full text is `result <id> --wait`.
+- `review --json` of the built-in reviewer gains `result: null`, `rawOutput` and `parseError`, and `result` for such a job prints the rendered review (heading, target, text) instead of the bare reviewer output (upstream #679).
+- `--wait` together with `--background` on a review is an error (`Choose either --wait or --background.`); both were accepted silently.
+- Codex availability is checked before a review job is recorded: a foreground review without `codex` no longer leaves a failed record.
+- The `/codex:review` and `/codex:adversarial-review` command files no longer use Claude Code's background Bash.
+
+### Fixed
+- Focus text given to a review through `--args-stdin` reaches the prompt exactly as typed: apostrophes, quotes, backslashes and line breaks are no longer split or dropped (upstream #714).
+- `--base <ref>` that does not resolve to a commit, or that starts with `-`, fails with `Base ref "<ref>" not found in this repository; …` before a job is recorded, instead of reviewing a wide or empty diff (upstream #653, PR #658).
+- The adversarial review prompt is capped: untracked content past 262144 bytes is listed by name, and a prompt over 786432 characters is cut at a line boundary with a marker and the reviewer reads the target itself (upstream #405, PR #461).
+- The adversarial review reads its structured result when Codex wraps the JSON in a code fence (with or without the `json` tag, LF or CRLF), puts prose before or after it, or embeds the object in prose: the first fenced block wins, otherwise the first complete JSON object in the text (upstream #583; recovery as in the sister plugin).
+- **Security:** every command file passed the slash-command arguments through a heredoc with the fixed delimiter `CODEX_ARGS`; an argument line equal to it ended the heredoc and ran the following lines on the host shell. The delimiter is now `CODEX_ARGS_` + 8 random hex characters chosen so that no argument line equals it (the rule `/codex:rescue` already used). Present since `--args-stdin` was introduced.
+- An untracked symlink is no longer read into the adversarial review context (a link to a file outside the repository put that file into the prompt); it is listed as `(skipped: symlink)`.
+- The inline diff of an adversarial review is read within the inline limit; a diff that grew past it between measuring and reading falls back to self-collection instead of failing with `ENOBUFS`.
+- A background worker that failed while starting lost its reason: its stdout and stderr now go to the job log, and an unreadable request file fails the job with `worker could not start: <reason>`.
+- `--wait`/`--background` inside the focus text no longer select the run mode in the review command files.
+
+### Internal
+- `codex-companion.mjs` is split into `scripts/commands/*` and `scripts/lib/cli.mjs` with no runtime change; the entry path and the worker's command line are unchanged.
+- `AGENTS.md`: for the maintainer the marketplace is a directory source, so `/codex:*` runs the main checkout.
+- Tests: the `SessionEnd` table injects the liveness probe; the broker idle-timeout test uses a wider window and prints the broker log on failure.
+
+### Known limitations
+- `/codex:result` shows a preview when the result is over 8 KB; `status` never shows the prompt — read it with `result --json` or `--output` (spec §Limits)
+- `task --await --json` and `result --wait --json` keep the 1.4.3 shape, without `truncated`/`omissions` (spec §Limits)
+- Any text after `/codex:review` selects the adversarial reviewer, including model or effort words in another language; they become focus text (spec §Limits)
+- Verbatim focus applies to review commands fed through `--args-stdin`; flags after the first focus word are focus text (spec §Limits)
+- A brokered background review follows the 1.4.2 cancel rules: `/codex:cancel` may answer `turn-not-interrupted` and kills nothing; that a real app-server honours `turn/interrupt` on a review turn is assumed (spec §Limits)
+- A background review keeps running after the session and keeps the session's broker alive while it runs (spec §Limits)
+- A background review resolves its target when the worker starts: with automatic scope, a tree changed in between is reviewed as found (spec §Limits)
+- Review context past the caps is only listed or cut; findings there depend on the model's own git reads; the built-in reviewer has no plugin-side cap (spec §Limits)
+- No wall-clock limit per job; use `--turn-timeout-ms` (spec §Limits)
+- The built-in reviewer never returns a schema-shaped `result` (spec §Limits)
+- `--output` on Windows does not set mode 0600; a crash or a failed write leaves a partial file, named in the error, which the next export to that path refuses; the path must be free when the command starts (spec §Limits)
+- A review reply that only quotes a JSON object is read as that object; if it has the review shape it is shown as the review — `--json` carries the raw reply in `rawOutput` (spec §Limits)
+
 ## 1.4.3 — 2026-09-30
 
 ### Internal

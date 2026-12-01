@@ -4,7 +4,7 @@ import process from "node:process";
 
 import { applyArgsStdin, printUsage } from "./lib/cli.mjs";
 import { handleCancel } from "./commands/cancel.mjs";
-import { REVIEW_ARG_SPEC, handleReview, handleReviewCommand } from "./commands/review.mjs";
+import { REVIEW_ARG_SPEC, executeReviewRun, handleReview, handleReviewCommand } from "./commands/review.mjs";
 import { handleSetup } from "./commands/setup.mjs";
 import { handleTaskWorker } from "./commands/shared.mjs";
 import { handleResult, handleStatus } from "./commands/status.mjs";
@@ -40,7 +40,7 @@ async function main() {
       await handleTransfer(argv);
       break;
     case "task-worker":
-      await handleTaskWorker(argv, { task: executeTaskRun });
+      await handleTaskWorker(argv, { review: executeReviewRun, task: executeTaskRun });
       break;
     case "status":
       await handleStatus(argv);

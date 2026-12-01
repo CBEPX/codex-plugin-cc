@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { isPidAlive, parseProtocolLines, resetWindowsIdentityCircuit, runPowerShell } from "../plugins/codex/scripts/lib/process.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveJobPidFile, resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 export const IS_WIN = process.platform === "win32";
 
@@ -180,4 +180,20 @@ export function seededRepo() {
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
   return repo;
+}
+
+// Registered as soon as a background job's id is known, before any wait or
+// assertion. The pid is resolved when the cleanup runs, from the sidecar the
+// parent wrote (`recordWorkerPid`); no sidecar means the job reached a terminal
+// record (which removes it), so there is nothing left to kill.
+export function killJobWorkerAfter(t, repo, jobId) {
+  t.after(() => {
+    let pid;
+    try {
+      pid = JSON.parse(fs.readFileSync(resolveJobPidFile(repo, jobId), "utf8")).pid;
+    } catch {
+      return;
+    }
+    try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
+  });
 }

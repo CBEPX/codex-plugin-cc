@@ -2,6 +2,7 @@ import {
   maybePrintCommandHelp,
   normalizeReasoningEffort,
   normalizeRequestedModel,
+  outputCommandResult,
   parseCommandInput,
   parseConfigOverrides,
   parseTimeoutOption,
@@ -14,7 +15,7 @@ import { buildReviewThreadName, parseStructuredOutput, readOutputSchema, runAppS
 import { buildAdversarialCollectionGuidance, collectReviewContext, ensureGitRepository, resolveReviewTarget } from "../lib/git.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "../lib/prompts.mjs";
 import { renderNativeReviewResult, renderReviewResult, validateReviewResultShape } from "../lib/render.mjs";
-import { createCompanionJob, ensureCodexAvailable, firstMeaningfulLine, runForegroundCommand } from "./shared.mjs";
+import { createCompanionJob, enqueueBackgroundJob, ensureCodexAvailable, firstMeaningfulLine, renderQueuedLaunch, runForegroundCommand } from "./shared.mjs";
 
 // 75 % of Codex's 1,048,576-character input limit; the rest covers the template
 // and the output schema (#405). `length` counts UTF-16 units, never fewer than
@@ -83,7 +84,7 @@ function validateNativeReviewRequest(target) {
   return nativeTarget;
 }
 
-async function executeReviewRun(request) {
+export async function executeReviewRun(request) {
   ensureCodexAvailable(request.cwd);
   ensureGitRepository(request.cwd);
 
@@ -284,14 +285,13 @@ export async function handleReviewCommand(argv, config) {
       title: metadata.title,
       workspaceRoot,
       jobClass: "review",
-      summary: metadata.summary,
-      // Until the companion detaches `--background` itself (S3b.3) the run stays
-      // here; the record still has to outlive the dispatching session.
-      background: Boolean(options.background)
+      summary: metadata.summary
     }),
     // Top level so `status` shows it: the status summary drops `request`.
     focusText: focusText || null
   };
+  // Also the request file of a background run (0600, the only place the
+  // unredacted --config values live); the worker re-resolves base and scope.
   const request = {
     cwd,
     base: options.base ?? null,
@@ -305,6 +305,16 @@ export async function handleReviewCommand(argv, config) {
     turnTimeoutMs,
     jobId: job.id
   };
+
+  if (options.background) {
+    // The task path unchanged: queued record (background: true, redacted
+    // request), request file, detached `task-worker`, recordWorkerPid.
+    const { payload: queued } = enqueueBackgroundJob(cwd, job, request);
+    const payload = notice ? { ...queued, notice } : queued;
+    outputCommandResult(payload, `${notice ? `${notice}\n` : ""}${renderQueuedLaunch(payload)}`, options.json);
+    return;
+  }
+
   await runForegroundCommand(job, (progress) => executeReviewRun({ ...request, onProgress: progress }), { json: options.json });
 }
 

@@ -22,4 +22,4 @@ When `CLAUDE_PLUGIN_DATA` is not set, job state falls back to a per-user directo
 
 ## Code path
 
-`plugins/codex/scripts/lib/process.mjs` (launcher, identity probe, kill script), `plugins/codex/scripts/lib/broker-lifecycle.mjs` (broker state machine), `plugins/codex/scripts/lib/job-control.mjs` (cancel decision), `plugins/codex/scripts/codex-companion.mjs` (cancel), `plugins/codex/scripts/lib/app-server.mjs` (close outcome), `plugins/codex/scripts/session-lifecycle-hook.mjs`; design: `docs/superpowers/specs/2026-09-28-codex-plugin-cc-v1.4.1-design.md`, `docs/superpowers/specs/2026-09-29-codex-plugin-cc-v1.4.2-design.md`.
+`plugins/codex/scripts/lib/process.mjs` (launcher, identity probe, kill script), `plugins/codex/scripts/lib/broker-lifecycle.mjs` (broker state machine), `plugins/codex/scripts/lib/job-control.mjs` (cancel decision), `plugins/codex/scripts/commands/cancel.mjs` (cancel), `plugins/codex/scripts/lib/app-server.mjs` (close outcome), `plugins/codex/scripts/session-lifecycle-hook.mjs`; design: `docs/superpowers/specs/2026-09-28-codex-plugin-cc-v1.4.1-design.md`, `docs/superpowers/specs/2026-09-29-codex-plugin-cc-v1.4.2-design.md`.

@@ -86,7 +86,9 @@ Use it when you want:
 - a review of your current uncommitted changes
 - a review of your branch compared to a base branch like `main`
 
-Use `--base <ref>` for branch review. It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want to challenge a specific decision or risk area.
+Use `--base <ref>` for branch review. Choose either `--wait` or `--background`.
+Without focus text, the command uses the built-in reviewer. Text after the flags selects the adversarial reviewer.
+A base ref that does not resolve to a local commit fails with exit 1 before the plugin records a job.
 
 Examples:
 
@@ -94,9 +96,15 @@ Examples:
 /codex:review
 /codex:review --base main
 /codex:review --background
+/codex:review look at the retry path in the uploader
 ```
 
-This command is read-only and will not perform any changes. When run in the background you can use [`/codex:status`](#codexstatus) to check on the progress and [`/codex:cancel`](#codexcancel) to cancel the ongoing task.
+This command is read-only. With `--background`, it returns a queued job ID and the worker continues after the Claude session ends.
+Use [`/codex:status`](#codexstatus), [`/codex:result`](#codexresult), or [`/codex:cancel`](#codexcancel) with that ID.
+With `--json`, the launch includes `jobId`, `status`, `title`, `summary` and `logFile`. It also includes `notice` when focus text selects the adversarial reviewer.
+
+The built-in review's `--json` result includes `result: null`, the prose in `rawOutput`, and an explanation in `parseError`.
+Review jobs record `focusText` and persist a named thread. Open it with `codex resume <session-id>`. The rescue command selects task threads.
 
 ### `/codex:adversarial-review`
 
@@ -105,7 +113,7 @@ Runs a **steerable** review that questions the chosen implementation and design.
 It can be used to pressure-test assumptions, tradeoffs, failure modes, and whether a different approach would have been safer or simpler.
 
 It uses the same review target selection as `/codex:review`, including `--base <ref>` for branch review.
-It also supports `--wait` and `--background`. Unlike `/codex:review`, it can take extra focus text after the flags.
+Choose either `--wait` or `--background` among the leading flags. The command passes focus text verbatim. Use `--` before focus text that starts with a dash.
 
 Use it when you want:
 
@@ -121,7 +129,11 @@ Examples:
 /codex:adversarial-review --background look for race conditions and question the chosen approach
 ```
 
-This command is read-only. It does not fix code.
+This command is read-only.
+
+The command includes up to 262144 bytes of untracked content and lists omitted paths. It skips untracked symlinks.
+If the prompt exceeds 786432 characters, the command trims the context at a line boundary. The reviewer can inspect the rest with read-only Git commands.
+The command can recover review JSON from a fenced block or surrounding prose. When parsing fails, the output includes the raw reply and parse error.
 
 ### `/codex:rescue`
 
@@ -166,6 +178,7 @@ Ask Codex to redesign the database connection to be more resilient.
 - under the hood, `/codex:rescue` and the `codex-rescue` agent are each a single `scripts/codex-companion.mjs task --await --prompt-stdin <flags>` call: `--await [--await-timeout-ms <ms>]` launches the same tracked background job as `--background`, then waits for it (default 540000 ms), and `--prompt-stdin` reads the prompt as stdin verbatim (so it cannot be combined with `--args-stdin`, `--prompt-file`, or prompt text on the command line). Exit code is 0 when the job completed, 1 when it failed or was cancelled, and 3 when the wait times out while the job is still queued or running — exit 3 prints a `Re-run: node "<abs>" result <id> --wait --timeout-ms 540000` hint, which is the only follow-up call the rescue flow makes. With `--args-stdin` (and a single-string `$ARGUMENTS`), a backslash escapes only a following quote, backslash or whitespace and stays literal before anything else, so `C:\Users\me` survives but `\\server\share` becomes `\server\share`; use `--prompt-stdin` for byte-exact text.
 - `result <id> [--wait [--timeout-ms <ms>]]` answers a different question, so it has its own contract: `result` exits 0 for any terminal record (completed, failed or cancelled) and 3 while the job is still active. Its exit code means "a result was retrieved", not "the job succeeded" — unlike `task --await` it never returns 1 for a failed job, so read the rendered record for the outcome. A plain `result <id>` on a still-running job prints the same `--wait` hint and exits 3 instead of failing (fixes upstream #498/#524, which reported "No job found" for a running job). `--json` on either returns `{ job, storedJob }` (or, on a timeout, the `status --json` snapshot plus a `resumeCommand` field).
 - The detached worker outlives the companion only when the companion returns on its own (exit 3); a host process-tree kill — e.g. Claude Code's Bash timeout — also kills the worker, so keep `--await-timeout-ms` below the host limit (default 540000 < 600000).
+- A background worker appends stdout and stderr to the job log. If it cannot read the request, the job ends as `failed` with `worker could not start: <reason>`.
 - `--turn-timeout-ms <ms>` (or `CODEX_TURN_TIMEOUT_MS`, also on `/codex:review` and `/codex:adversarial-review`) bounds a single Codex turn: on expiry it interrupts the turn and returns a structured failed result ("turn timed out after `<ms>` ms") instead of hanging. Default is `0` (unbounded). The budget travels with a `--background`/`--await` job, so a detached worker enforces it too. The interrupt is not trusted on its own: the run waits up to 10 s for the turn's terminal notification, and if none arrives the failure says so ("interrupt not acknowledged — the turn may still be running in the shared runtime, check status or cancel"), because a shared broker runtime can keep executing a turn nobody is listening to any more. A run that owns its own app-server (a cold `--resume-last`) closes it in that case, which does stop the turn (stdin EOF, then `SIGTERM`, then `SIGKILL`, so the close is bounded too). Partial output on a timed-out turn is best-effort: only whole items Codex had already completed are kept, so a turn interrupted mid-message reports less text than Codex had produced.
 - the `SessionEnd` hook works to one absolute budget (`SESSION_END_BUDGET_MS`, 12 s; `CODEX_COMPANION_SESSION_END_BUDGET_MS` can only *shorten* it — a larger value is ignored with a note, since the hook timeout is fixed), and every bounded step inside it — the workspace state lock, each broker handshake, the busy retries, the teardown probe — is clamped to what is left of that budget. `hooks/hooks.json` gives `SessionEnd` a 15 s timeout, which must stay **above** the budget: below it Claude Code would kill the hook mid-decision instead of letting it report one. A test asserts the pair, so the two numbers cannot drift apart.
 - if a background job's session ends while `CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS=0`, the shared broker that keeps running for that job never self-terminates on its own — its normal idle exit is disabled in that configuration, so the broker only goes away once the job finishes (or is reaped as dead) and a later `SessionEnd` runs.
@@ -205,6 +218,7 @@ Examples:
 ```bash
 /codex:status
 /codex:status task-abc123
+/codex:status task-abc123 --output ./status-task-abc123.json
 ```
 
 Use it to:
@@ -214,6 +228,10 @@ Use it to:
 - confirm whether a task is still running
 
 `status <id> --wait [--timeout-ms <ms>]` blocks until the job reaches a terminal status; it exits 1 when the wait times out while the job is still running (with `--json` too, whose snapshot carries `waitTimedOut: true`), and the text output ends with `Timed out after <N>s while the job was still running.`
+
+`status` caps text and JSON output at 8192 bytes and omits the prompt and result bodies. Use `--all` to include older records.
+The JSON view reports `totalJobs` and `omittedJobs`. When truncated, it also reports `truncated`, `omissions` and `nextStep`.
+Use `--output <new-path>` to export the complete status payload. The command refuses existing paths and prints `{ outputFile, bytes, sha256 }` on success.
 
 ### `/codex:result`
 
@@ -227,9 +245,13 @@ Examples:
 /codex:result task-abc123
 /codex:result task-abc123 --wait
 /codex:result task-abc123 --wait --timeout-ms 60000
+/codex:result task-abc123 --output ./result-task-abc123.json
 ```
 
 On a job that already has a terminal record (completed, failed, or cancelled), `/codex:result` exits 0 and shows it — the exit code reports that a result was retrieved, not whether the job succeeded. On a job that is still queued or running, a plain `/codex:result <id>` prints a `Re-run: … result <id> --wait` hint and exits 3 instead of failing; add `--wait [--timeout-ms <ms>]` (default 540000 ms) to block until the job reaches a terminal status instead of returning immediately. `--json` returns `{ job, storedJob }` (or, on a `--wait` timeout, the `status --json` snapshot plus a `resumeCommand` field).
+
+A plain `result <id>` caps text and JSON output at 8192 bytes. If shortened, it shows a preview and a path to the full output.
+Use `result <id> --wait` for the full text or `--output <new-path>` to export the full JSON. Choose one option.
 
 ### `/codex:cancel`
 
@@ -300,6 +322,7 @@ When unset, the cap is 3. Set it to `0` explicitly to keep the gate unbounded (t
 ### Start Something Long-Running
 
 ```bash
+/codex:review --background
 /codex:adversarial-review --background
 /codex:rescue --background investigate the flaky test
 ```

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { spawn } from "node:child_process";
 import process from "node:process";
 
@@ -29,6 +30,7 @@ import {
   createJobProgressUpdater,
   createJobRecord,
   createProgressReporter,
+  markJobDead,
   registerWorkerCrashGuard,
   runTrackedJob
 } from "../lib/tracked-jobs.mjs";
@@ -203,14 +205,29 @@ export async function runForegroundCommand(job, runner, options = {}) {
   return execution;
 }
 
-function spawnDetachedTaskWorker(cwd, jobId) {
-  const child = spawn(process.execPath, [COMPANION_SCRIPT, "task-worker", "--cwd", cwd, "--job-id", jobId], {
-    cwd,
-    env: process.env,
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true
-  });
+// The worker's stdout and stderr are appended to its job log, so what it prints
+// before it can write the log itself (an import error, main's catch) stays next
+// to its record. The same pattern as the broker's own log (`spawnBrokerProcess`,
+// lib/broker-lifecycle.mjs:129-141). The child gets a duplicate of the
+// descriptor; the parent's copy is closed at once.
+function spawnDetachedTaskWorker(cwd, jobId, logFile) {
+  const logFd = fs.openSync(logFile, "a");
+  let child;
+  try {
+    child = spawn(process.execPath, [COMPANION_SCRIPT, "task-worker", "--cwd", cwd, "--job-id", jobId], {
+      cwd,
+      env: process.env,
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      windowsHide: true
+    });
+  } finally {
+    fs.closeSync(logFd);
+  }
+  // An asynchronous spawn failure (ENOENT, EACCES) arrives as 'error'; unhandled,
+  // it would crash the parent. enqueueBackgroundJob already turns the missing pid
+  // into a failed record; this keeps the reason in the log.
+  child.on("error", (error) => appendLogLine(logFile, `Could not spawn the background Codex worker: ${error.message}`));
   child.unref();
   return child;
 }
@@ -227,7 +244,7 @@ export function enqueueBackgroundJob(cwd, job, request) {
     status: "queued",
     phase: "queued",
     // Marks the job as one SessionEnd must leave running (#355). The pid is null
-    // here because this record is written BEFORE the spawn; `updateJobPid`
+    // here because this record is written BEFORE the spawn; `recordWorkerPid`
     // patches the real one in as soon as the worker exists.
     background: true,
     pid: null,
@@ -241,7 +258,7 @@ export function enqueueBackgroundJob(cwd, job, request) {
 
   let child;
   try {
-    child = spawnDetachedTaskWorker(cwd, job.id);
+    child = spawnDetachedTaskWorker(cwd, job.id, logFile);
     if (child.pid === undefined) {
       throw new Error("Could not spawn the background Codex worker.");
     }
@@ -276,28 +293,29 @@ export function enqueueBackgroundJob(cwd, job, request) {
   };
 }
 
+// The detached worker of every background job. The subcommand stays `task-worker`
+// with the same argv, so `workerCommandLine` and the reaper's companion-path
+// match are unchanged. A review record runs the review runner; anything else — a
+// task, or a job queued before 1.5.0 without `jobClass` — runs the task runner.
 export async function handleTaskWorker(argv, runners) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd", "job-id"]
   });
-
-  if (!options["job-id"]) {
+  const jobId = options["job-id"];
+  if (!jobId) {
     throw new Error("Missing required --job-id for task-worker.");
   }
 
   const workspaceRoot = resolveCommandWorkspace(options);
-  const storedJob = readStoredJob(workspaceRoot, options["job-id"]);
+  const storedJob = readStoredJob(workspaceRoot, jobId);
   if (!storedJob) {
-    throw new Error(`No stored job found for ${options["job-id"]}.`);
+    throw new Error(`No stored job found for ${jobId}.`);
   }
 
-  // The private payload carries the unredacted request; fall back to the record
-  // for jobs queued before that file existed.
-  const request = consumeJobRequestFile(workspaceRoot, options["job-id"]) ?? storedJob.request;
-  if (!request || typeof request !== "object") {
-    throw new Error(`Stored job ${options["job-id"]} is missing its task request payload.`);
-  }
+  if (!isActiveJobStatus(storedJob.status)) return;
 
+  // From here every failure ends the job with its own reason: the crash guard
+  // for an async crash, the catch below for an unreadable request.
   const { logFile, progress } = createTrackedProgress(
     {
       ...storedJob,
@@ -307,7 +325,28 @@ export async function handleTaskWorker(argv, runners) {
       logFile: storedJob.logFile ?? null
     }
   );
-  registerWorkerCrashGuard(workspaceRoot, options["job-id"], logFile);
+  registerWorkerCrashGuard(workspaceRoot, jobId, logFile);
+
+  let request;
+  try {
+    // The private payload carries the unredacted request; fall back to the
+    // record for jobs queued before that file existed.
+    request = consumeJobRequestFile(workspaceRoot, jobId);
+    if (request === null && !storedJob.requestFile) request = storedJob.request;
+    if (!request || typeof request !== "object" || Array.isArray(request)) {
+      throw new Error(`Stored job ${jobId} is missing its task request payload.`);
+    }
+  } catch (error) {
+    // A JSON error quotes the start of the file, which may hold a --config
+    // value: neither the record nor the log (this worker's stderr) gets it.
+    const reason = error instanceof SyntaxError ? "its request file is not valid JSON" : error instanceof Error ? error.message : String(error);
+    const message = `worker could not start: ${reason}`;
+    // Also removes the payload and the pid sidecar; keeps a terminal record.
+    markJobDead(workspaceRoot, { ...storedJob, logFile }, message);
+    throw new Error(message);
+  }
+  const runner = storedJob.jobClass === "review" ? runners.review : runners.task;
+
   await runTrackedJob(
     {
       ...storedJob,
@@ -315,7 +354,7 @@ export async function handleTaskWorker(argv, runners) {
       logFile
     },
     () =>
-      runners.task({
+      runner({
         ...request,
         onProgress: progress
       }),

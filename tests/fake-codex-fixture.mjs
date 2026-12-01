@@ -302,6 +302,9 @@ const CLOSE_DELAY_MS = Number(process.env.FAKE_CODEX_CLOSE_DELAY_MS || 0);
 // Test knob: hold a plain turn open for this long before completing it, so a
 // test can observe a job that is still running.
 const TURN_DELAY_MS = Number(process.env.FAKE_CODEX_TURN_DELAY_MS || 0);
+// Test knob: hold a review/start turn open for this long before it completes, so
+// a test can cancel a running built-in review. Registered like a held plain turn.
+const REVIEW_DELAY_MS = Number(process.env.FAKE_CODEX_REVIEW_DELAY_MS || 0);
 
 // Test knob: for with-subagent, announce the sub-thread (thread/started) before
 // the turn/start response, so the client must buffer and replay it.
@@ -483,10 +486,8 @@ rl.on("line", (line) => {
         }
         const turnId = nextTurnId(state);
         send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } });
-        emitTurnCompleted(reviewThread.id, turnId, [
-          {
-            started: { type: "enteredReviewMode", id: turnId, review: "current changes" }
-          },
+        const entered = { started: { type: "enteredReviewMode", id: turnId, review: "current changes" } };
+        const finished = [
           ...(BEHAVIOR === "with-reasoning"
             ? [
                 {
@@ -502,7 +503,26 @@ rl.on("line", (line) => {
           {
             completed: { type: "exitedReviewMode", id: turnId, review: nativeReviewText(message.params.target) }
           }
-        ]);
+        ];
+        if (REVIEW_DELAY_MS > 0) {
+          // Registered in interruptibleTurns: turn/interrupt completes it as
+          // "interrupted", and the FAKE_CODEX_IGNORE_* knobs apply.
+          send({ method: "turn/started", params: { threadId: reviewThread.id, turn: buildTurn(turnId) } });
+          send({ method: "item/started", params: { threadId: reviewThread.id, turnId, item: entered.started } });
+          const timer = setTimeout(() => {
+            if (!interruptibleTurns.has(turnId)) {
+              return;
+            }
+            interruptibleTurns.delete(turnId);
+            for (const entry of finished) {
+              send({ method: "item/completed", params: { threadId: reviewThread.id, turnId, item: entry.completed } });
+            }
+            send({ method: "turn/completed", params: { threadId: reviewThread.id, turn: buildTurn(turnId, "completed") } });
+          }, REVIEW_DELAY_MS);
+          interruptibleTurns.set(turnId, { threadId: reviewThread.id, timer });
+          break;
+        }
+        emitTurnCompleted(reviewThread.id, turnId, [entered, ...finished]);
         break;
       }
 

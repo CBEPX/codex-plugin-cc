@@ -8,14 +8,17 @@ import {
   FAKE_RESOLVED_SETTINGS,
   initGitRepo,
   IS_WIN,
+  jobDiagnostics,
+  killJobWorkerAfter,
   makeTempDir,
   readJobRecord,
   readStateIndex,
   run,
   SCRIPT,
-  seededRepo
+  seededRepo,
+  SESSION_HOOK
 } from "./helpers.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveJobRequestFile, resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 const REVIEW_FOCUS_NOTICE = "Focus text given: running the adversarial reviewer (the built-in reviewer accepts no instructions).";
 
@@ -32,6 +35,18 @@ function installBrokenCodex(binDir) {
   fs.writeFileSync(path.join(binDir, IS_WIN ? "codex.cjs" : "codex"), "#!/usr/bin/env node\nprocess.exit(1);\n");
 }
 
+
+function sessionEnd(repo, env) {
+  return run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) });
+}
+
+// Waits for a detached review to finish; a failure prints the record and the log tail.
+function waitCompleted(repo, jobId, env) {
+  const waited = run(process.execPath, [SCRIPT, "status", jobId, "--wait", "--timeout-ms", "30000", "--json"], { cwd: repo, env });
+  assert.equal(waited.status, 0, `${waited.stderr}\n${jobDiagnostics(repo, jobId)}`);
+  assert.equal(JSON.parse(waited.stdout).job.status, "completed", jobDiagnostics(repo, jobId));
+  return readJobRecord(repo, jobId);
+}
 
 test("review renders a no-findings result from app-server review/start", () => {
   const repo = makeTempDir();
@@ -316,35 +331,39 @@ test("adversarial review rejects staged-only scope to match review target select
   assert.match(result.stderr, /Use one of: auto, working-tree, branch, or pass --base <ref>/i);
 });
 
-test("review accepts --background while still running as a tracked review job", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
+test("review --background returns the queued job at once and a detached worker finishes it", { timeout: 90_000 }, (t) => {
+  const repo = seededRepo();
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir();
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  const env = buildEnv(binDir);
+  t.after(() => sessionEnd(repo, env));
 
-  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json", "--config", "model_provider=ollama"], { cwd: repo, env });
   assert.equal(launched.status, 0, launched.stderr);
-  const launchPayload = JSON.parse(launched.stdout);
-  assert.equal(launchPayload.review, "Review");
-  assert.match(launchPayload.codex.stdout, /No material issues found/);
+  const queued = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, queued.jobId);
+  assert.deepEqual(Object.keys(queued).sort(), ["jobId", "logFile", "status", "summary", "title"]);
+  assert.deepEqual([queued.status, queued.title], ["queued", "Codex Review"]);
+  assert.match(queued.jobId, /^review-/);
 
-  const status = run(process.execPath, [SCRIPT, "status"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
+  const stored = waitCompleted(repo, queued.jobId, env);
+  assert.deepEqual([stored.background, stored.jobClass, stored.kind, stored.focusText], [true, "review", "review", null]);
+  assert.deepEqual(stored.request.config, { model_provider: "[redacted]" });
+  assert.deepEqual([stored.request.reviewName, stored.request.notice], ["Review", null]);
+  assert.equal(fs.existsSync(resolveJobRequestFile(repo, queued.jobId)), false, "the worker consumed its request file");
+  assert.equal(stored.result.result, null, "the built-in #679 shape");
+  assert.equal(typeof stored.result.parseError, "string");
+  assert.match(stored.rendered, /Reviewed uncommitted changes/);
+  assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).lastThreadStart.config.model_provider, "ollama", "the worker got the unredacted --config value");
 
-  assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, /# Codex Status/);
-  assert.match(status.stdout, /Codex Review/);
-  assert.match(status.stdout, /completed/);
+  const text = run(process.execPath, [SCRIPT, "adversarial-review", "--background"], { cwd: repo, env });
+  assert.equal(text.status, 0, text.stderr);
+  const line = /^Codex Adversarial Review started in the background as (review-\S+)\. Check \/codex:status \1 for progress\.\n$/.exec(text.stdout);
+  assert.ok(line, text.stdout);
+  killJobWorkerAfter(t, repo, line[1]);
+  assert.equal(waitCompleted(repo, line[1], env).kind, "adversarial-review");
 });
 
 test("review forwards model, review_model, effort and config overrides into thread/start config", () => {
@@ -622,4 +641,90 @@ test("adversarial-review reports a bare null reply as an invalid review shape (#
   assert.equal(payload.result, null);
   assert.equal(payload.parseError, "Invalid review shape: Expected a top-level JSON object.");
   assert.equal(payload.rawOutput, "null");
+});
+
+test("review --background with focus text queues the adversarial reviewer behind the notice", { timeout: 90_000 }, (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir();
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  const env = buildEnv(binDir);
+  t.after(() => sessionEnd(repo, env));
+
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json", "check", "the", "retry", "path"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const queued = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, queued.jobId);
+  assert.deepEqual(Object.keys(queued).sort(), ["jobId", "logFile", "notice", "status", "summary", "title"]);
+  assert.deepEqual([queued.notice, queued.title], [REVIEW_FOCUS_NOTICE, "Codex Adversarial Review"]);
+  const stored = waitCompleted(repo, queued.jobId, env);
+  assert.deepEqual(
+    [stored.kind, stored.focusText, stored.request.focusText, stored.request.notice, stored.request.reviewName],
+    ["adversarial-review", "check the retry path", "check the retry path", REVIEW_FOCUS_NOTICE, "Adversarial Review"]
+  );
+  assert.ok(stored.rendered.startsWith(`${REVIEW_FOCUS_NOTICE}\n\n# Codex Adversarial Review`), stored.rendered);
+  assert.ok(fs.readFileSync(stored.logFile, "utf8").includes(REVIEW_FOCUS_NOTICE), "the worker logged the notice");
+  assert.match(JSON.parse(fs.readFileSync(statePath, "utf8")).lastTurnStart.prompt, /check the retry path/);
+
+  const text = run(process.execPath, [SCRIPT, "review", "--background", "second", "pass"], { cwd: repo, env });
+  assert.equal(text.status, 0, text.stderr);
+  const [first, second, rest] = text.stdout.split("\n");
+  assert.equal(first, REVIEW_FOCUS_NOTICE);
+  const line = /^Codex Adversarial Review started in the background as (review-\S+)\. Check \/codex:status \1 for progress\.$/.exec(second);
+  assert.ok(line && rest === "", text.stdout);
+  killJobWorkerAfter(t, repo, line[1]);
+  waitCompleted(repo, line[1], env);
+});
+
+// findLatestResumableTaskJob keeps jobClass "task" only, and a review thread's
+// name never starts with "Codex Companion Task": neither a tracked review job nor
+// its persisted thread may be what `task --resume-last` continues.
+test("a background review is never a resume candidate for task --resume-last", { timeout: 90_000 }, (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const env = { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "sess-review" };
+  t.after(() => sessionEnd(repo, env));
+
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  assert.ok(waitCompleted(repo, jobId, env).threadId, "the review recorded its thread");
+
+  const candidate = run(process.execPath, [SCRIPT, "task-resume-candidate", "--json"], { cwd: repo, env });
+  assert.equal(candidate.status, 0, candidate.stderr);
+  assert.equal(JSON.parse(candidate.stdout).available, false);
+  // With a session: the tracked-job list. Without one: the thread-name lookup.
+  for (const resumeEnv of [env, buildEnv(binDir)]) {
+    const resume = run(process.execPath, [SCRIPT, "task", "--resume-last", "follow up"], { cwd: repo, env: resumeEnv });
+    assert.equal(resume.status, 1, resume.stdout);
+    assert.match(resume.stderr, /No previous Codex task thread was found for this repository\./);
+  }
+});
+
+test("usage shows focus text on review", () => {
+  const help = run(process.execPath, [SCRIPT, "help"]);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /codex-companion\.mjs review \[--wait\|--background\] .*\[--config key=value\]\.\.\. \[focus text\]\n/);
+});
+
+// The companion side of the command files' mode rule: a mode word after the first
+// focus word is focus (#547, verbatim tail #714), so nothing detaches.
+test("--background inside the focus text is focus, not a mode flag", () => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir();
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+
+  const result = run(process.execPath, [SCRIPT, "adversarial-review", "--args-stdin"], { cwd: repo, env: buildEnv(binDir), input: "investigate --background handling\n" });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Missing empty-state guard/, "the review ran in the foreground");
+  const record = readJobRecord(repo);
+  assert.deepEqual([record.status, record.background, record.focusText], ["completed", undefined, "investigate --background handling"]);
+  assert.match(JSON.parse(fs.readFileSync(statePath, "utf8")).lastTurnStart.prompt, /investigate --background handling/);
 });
