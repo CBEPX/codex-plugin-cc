@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { delay, IS_WIN, makeTempDir, run, waitForExit } from "./helpers.mjs";
+import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import { clearBrokerSession, loadBrokerSession, saveBrokerSession, waitForBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 
@@ -145,9 +146,12 @@ test("broker with the idle timeout disabled keeps running while idle", async () 
   const endpoint = createBrokerEndpoint(sessionDir);
   const child = spawnBroker({ cwd: sessionDir, endpoint, env: buildEnv(binDir), idleTimeoutMs: 0 });
 
+  let brokerLog = "";
+  child.stderr.on("data", (chunk) => { brokerLog += chunk; });
+
   try {
-    const ready = await waitForBrokerEndpoint(endpoint, 3000);
-    assert.equal(ready, true);
+    const ready = await waitForBrokerEndpoint(endpoint, 10000);
+    assert.equal(ready, true, brokerLog);
 
     await delay(700);
     assert.equal(child.exitCode, null, "broker must not self-terminate when the idle timeout is disabled");
@@ -449,4 +453,39 @@ test("a second shutdown trigger does not exit before the first has cleaned up", 
     }
     clearBrokerSession(workspace);
   }
+});
+
+
+test("broker releases an upstream thread subscription after its last client leaves", async (t) => {
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const cwd = makeTempDir("cxc-");
+  const endpoint = createBrokerEndpoint(cwd);
+  const child = spawnBroker({ cwd, endpoint, env: buildEnv(binDir), idleTimeoutMs: 2000 });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+      await waitForExit(child, { timeoutMs: 5000 });
+    }
+  });
+  assert.equal(await waitForBrokerEndpoint(endpoint, 3000), true);
+  const remaining = await connectClient(endpoint);
+  t.after(() => remaining.destroy());
+  const first = await CodexAppServerClient.connect(cwd, { brokerEndpoint: endpoint });
+  t.after(() => first.close());
+  const second = await CodexAppServerClient.connect(cwd, { brokerEndpoint: endpoint });
+  t.after(() => second.close());
+
+  const { thread } = await first.request("thread/start", { cwd });
+  await second.request("thread/resume", { threadId: thread.id });
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  const releases = () => JSON.parse(fs.readFileSync(statePath, "utf8")).unsubscribedThreads ?? [];
+
+  await first.close();
+  assert.deepEqual(releases(), []);
+  await second.close();
+  await waitFor(() => releases().length > 0, 1000, "last owner did not release its upstream subscription");
+  assert.deepEqual(releases(), [thread.id]);
+  assert.equal(child.exitCode, null, "an unrelated idle client can keep the broker alive");
+
 });

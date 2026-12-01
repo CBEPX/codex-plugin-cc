@@ -5,10 +5,10 @@ import { makeTempDir } from "./helpers.mjs";
 import { readJobFile, resolveJobFile, resolveStateDir, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { BROKER_ENDPOINT_ENV } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { DEAD_WORKER_MESSAGE, filterJobsForSession, SESSION_ID_ENV } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+import { appendLogBlock, appendLogLine, DEAD_WORKER_MESSAGE, filterJobsForSession, SESSION_ID_ENV } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 import assert from "node:assert/strict";
 
-import { brokerExclusion, brokerPresence, buildStatusSnapshot, cancelDecision, commitCancel, isWorkerProvedRecord, isWorkerTerminalRecord } from "../plugins/codex/scripts/lib/job-control.mjs";
+import { brokerExclusion, brokerPresence, buildStatusSnapshot, readJobProgressPreview, cancelDecision, commitCancel, isWorkerProvedRecord, isWorkerTerminalRecord } from "../plugins/codex/scripts/lib/job-control.mjs";
 import { emitCancelPending, renderCancelPending } from "../plugins/codex/scripts/lib/render.mjs";
 
 const SURVIVORS = [{ pid: 4301, identity: "win32:7" }];
@@ -278,4 +278,12 @@ test("buildStatusSnapshot never counts active jobs or the latest finished job as
   assert.deepEqual([listed.totalJobs, listed.omittedJobs], [12, 2]);
   const all = buildStatusSnapshot(workspace, { env: {}, all: true });
   assert.deepEqual([all.totalJobs, all.omittedJobs], [12, 0]);
+});
+
+test("timestamp-looking output inside a logged block is not progress", () => {
+  const log = path.join(makeTempDir(), "job.log");
+  appendLogLine(log, "Starting task.");
+  appendLogBlock(log, "Assistant message", "[2030-01-02T03:04:05.000Z] not progress");
+  appendLogLine(log, "Completed task.");
+  assert.deepEqual(readJobProgressPreview(log), ["Starting task.", "Completed task."]);
 });

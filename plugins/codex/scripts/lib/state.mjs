@@ -646,6 +646,7 @@ function saveStateLocked(cwd, state) {
       ...defaultState().config,
       ...(state.config ?? {})
     },
+    ...(state.archiveResume ? { archiveResume: state.archiveResume } : {}),
     jobs: nextJobs
   };
 

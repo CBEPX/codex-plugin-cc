@@ -101,3 +101,8 @@ test("renderStoredJobResult prints a 1.5.0 built-in review's rendered text and a
   const legacy = { rendered, result: { review: "Review", codex } };
   assert.equal(renderStoredJobResult(job, legacy), "Reviewed uncommitted changes.\n");
 });
+
+
+test("shorten keeps UTF-16 surrogate pairs intact at the truncation boundary", () => {
+  assert.equal(shorten("a\ud83d\ude00 followed by more text", 5), "a...");
+});

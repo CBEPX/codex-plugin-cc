@@ -98,7 +98,7 @@ test("rescue command absorbs continue semantics", () => {
   const readme = read("README.md", ROOT);
   const runtimeSkill = read("skills/codex-cli-runtime/SKILL.md");
 
-  assert.match(rescue, /show the output verbatim, then your assessment/i);
+  assert.match(rescue, /show the output verbatim, then add your assessment/i);
   assert.match(rescue, /allowed-tools:\s*Bash\(node:\*\),\s*AskUserQuestion,\s*Agent/);
   // Regression for #234: `Skill(codex:rescue)` from the main agent recursed
   // because rescue.md named the routing with ambiguous prose ("Route this
@@ -128,9 +128,9 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /--resume/);
   assert.match(agent, /--fresh/);
   assert.match(agent, /thin forwarding wrapper/i);
-  assert.match(agent, /the output ends with a `Re-run:` line/i);
+  assert.match(agent, /Exit 3\. Run the exact `Re-run:` command/i);
   assert.doesNotMatch(agent, /prefer background execution/i);
-  assert.match(runtimeSkill, /Launch exactly one job per rescue handoff with `task --await --prompt-stdin`/i);
+  assert.match(runtimeSkill, /Launch one job per rescue handoff with `task --await --prompt-stdin`/i);
   assert.match(agent, /Bash tool's 10-minute cap/i);
   assert.match(agent, /do not inspect the repository, read files, grep, cancel jobs, summarize output, or do any other follow-up work of your own/i);
   assert.match(agent, /Do not call `review`, `adversarial-review`, or `cancel`/i);
@@ -182,14 +182,14 @@ test("rescue runs synchronously through the companion and uses Agent only for --
   const agent = read("agents/codex-rescue.md");
   const runtimeSkill = read("skills/codex-cli-runtime/SKILL.md");
   assert.match(rescue, /task --await --prompt-stdin/);
-  assert.match(rescue, /the output ends with a `Re-run:` line/i);
+  assert.match(rescue, /Exit 3\. Run the exact `Re-run:` command/i);
   assert.match(rescue, /`--background`: invoke the `Agent` tool with `codex:codex-rescue`/);
   assert.match(rescue, /--config/);
   assert.doesNotMatch(agent, /^model:/m);
   assert.doesNotMatch(agent, /return nothing/i);
   assert.match(agent, /exit status and stderr/i);
   assert.match(agent, /task --await --prompt-stdin/);
-  assert.match(agent, /the output ends with a `Re-run:` line/i);
+  assert.match(agent, /Exit 3\. Run the exact `Re-run:` command/i);
   assert.doesNotMatch(agent, /task-resume-candidate --json/);
   // Fix round 1: the agent must defer to SKILL.md's "only permitted follow-up
   // is the printed Re-run line" rule instead of granting itself a separate
@@ -213,7 +213,7 @@ test("transfer, result, and cancel commands are exposed as deterministic runtime
   assert.match(transfer, /codex-companion\.mjs" transfer --args-stdin <<'CODEX_ARGS_<random>'/);
   assert.match(transfer, /codex resume <session-id>/);
   assert.match(result, /disable-model-invocation:\s*true/);
-  assert.match(result, /argument-hint:\s*'\[job-id\] \[--wait\] \[--timeout-ms <ms>\] \[--output <new-path>\]'/);
+  assert.match(result, /argument-hint:\s*'\[job-id\] \[--cwd <workspace>\] \[--wait\] \[--timeout-ms <ms>\] \[--output <new-path>\]'/);
   assert.match(result, /codex-companion\.mjs" result --args-stdin <<'CODEX_ARGS_<random>'/);
   assert.match(cancel, /disable-model-invocation:\s*true/);
   assert.match(cancel, /codex-companion\.mjs" cancel --args-stdin <<'CODEX_ARGS_<random>'/);
@@ -230,7 +230,7 @@ test("result.md presents a truncated preview as printed and fetches the full tex
   assert.match(result, /Do not re-run the command on your own/);
   assert.match(
     result,
-    /Only when the user asks for the full text, run `node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" result <id> --wait`/
+    /Only when the user asks for the full text, run `node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" result <id> --cwd <workspace> --wait`/
   );
   assert.doesNotMatch(result, /present the full (command )?output/i);
   assert.match(read("commands/status.md"), /ends with a `Truncated:` line/);
@@ -279,7 +279,7 @@ test("setup command can offer Codex install and still points users to codex logi
   const setup = read("commands/setup.md");
   const readme = read("README.md", ROOT);
 
-  assert.match(setup, /argument-hint:\s*'\[--enable-review-gate\|--disable-review-gate\] \[--review-gate-model <model\|inherit>\] \[--review-gate-effort <effort\|inherit>\]'/);
+  assert.match(setup, /argument-hint:\s*'\[--model <id-or-alias>\] \[--enable-review-gate\|--disable-review-gate\] \[--review-gate-model <model\|inherit>\] \[--review-gate-effort <effort\|inherit>\]'/);
   assert.match(setup, /AskUserQuestion/);
   assert.match(setup, /npm install -g @openai\/codex/);
   assert.match(setup, /codex-companion\.mjs" setup --json --args-stdin <<'CODEX_ARGS_<random>'/);
@@ -433,14 +433,14 @@ test("SKILL.md execution rules describe the single-call flow, not the old two-st
   assert.doesNotMatch(runtimeSkill, /task --background --json/);
   assert.doesNotMatch(runtimeSkill, /polls only that job's own `status`/);
   assert.match(runtimeSkill, /task --await --prompt-stdin/);
-  assert.match(runtimeSkill, /result <id> --wait --timeout-ms 540000/);
+  assert.match(runtimeSkill, /Stop on exit 0 or 1/);
   assert.doesNotMatch(runtimeSkill, /task "<raw arguments>"/);
 });
 
 // `task --await` reports the job's outcome; `result` reports whether a record
 // could be retrieved. Automation cannot act on a published contract that claims
 // both return 0 for a failed job one line after saying `--await` returns 1.
-test("README keeps the task --await and result exit-code contracts apart", () => {
+test("README documents the task --await and result exit codes", () => {
   const readme = read("README.md", ROOT);
 
   assert.match(
@@ -450,7 +450,7 @@ test("README keeps the task --await and result exit-code contracts apart", () =>
   );
   assert.match(
     readme,
-    /`result` exits 0 for any terminal record \(completed, failed or cancelled\) and 3 while the job is still active/,
+    /exits 0 for a completed job, 1 for a failed or cancelled job, and 3 while the job remains active/,
     "the result contract must be stated separately"
   );
   assert.doesNotMatch(

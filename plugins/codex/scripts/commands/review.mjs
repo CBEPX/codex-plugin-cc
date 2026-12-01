@@ -14,7 +14,7 @@ import {
 import { buildReviewThreadName, parseStructuredOutput, readOutputSchema, runAppServerReview, runAppServerTurn } from "../lib/codex.mjs";
 import { buildAdversarialCollectionGuidance, collectReviewContext, ensureGitRepository, resolveReviewTarget } from "../lib/git.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "../lib/prompts.mjs";
-import { renderNativeReviewResult, renderReviewResult, validateReviewResultShape } from "../lib/render.mjs";
+import { renderIncompleteResult, renderNativeReviewResult, renderReviewResult, validateReviewResultShape } from "../lib/render.mjs";
 import { createCompanionJob, enqueueBackgroundJob, ensureCodexAvailable, firstMeaningfulLine, renderQueuedLaunch, runForegroundCommand } from "./shared.mjs";
 
 // 75 % of Codex's 1,048,576-character input limit; the rest covers the template
@@ -43,7 +43,7 @@ export function buildAdversarialReviewPrompt(context, focusText, onLog = null) {
   // Over the ceiling: keep whole lines of the context, say where it stops, and
   // have Codex collect the rest itself.
   const content = context.content;
-  const selfCollect = { ...variables, REVIEW_COLLECTION_GUIDANCE: buildAdversarialCollectionGuidance({ includeDiff: false }) };
+  const selfCollect = { ...variables, REVIEW_COLLECTION_GUIDANCE: buildAdversarialCollectionGuidance({ includeDiff: false, comparison: context.comparison }) };
   const frame = interpolateTemplate(template, { ...selfCollect, REVIEW_INPUT: "" }).length;
   const budget = MAX_REVIEW_PROMPT_CHARS - frame - truncationMarker(content.length).length;
   const cutAt = budget > 0 ? content.lastIndexOf("\n", budget - 1) : -1;
@@ -111,6 +111,7 @@ export async function executeReviewRun(request) {
       threadName: buildReviewThreadName(reviewName, target.label),
       onProgress: request.onProgress
     });
+    const failure = result.status === 0 ? null : result.error?.message || result.stderr || "Codex review failed.";
     const payload = {
       review: reviewName,
       target,
@@ -119,6 +120,7 @@ export async function executeReviewRun(request) {
       codex: {
         status: result.status,
         stderr: result.stderr,
+        errorMessage: failure,
         stdout: result.reviewText,
         reasoning: result.reasoningSummary
       },
@@ -126,7 +128,7 @@ export async function executeReviewRun(request) {
       rawOutput: result.reviewText,
       parseError: BUILTIN_REVIEW_PARSE_ERROR
     };
-    const rendered = renderNativeReviewResult(
+    const rendered = failure ? renderIncompleteResult("failed", failure, result.reviewText) : renderNativeReviewResult(
       {
         status: result.status,
         stdout: result.reviewText,
@@ -142,10 +144,11 @@ export async function executeReviewRun(request) {
       resolved: result.resolved,
       appServerExited: result.appServerExited,
       turnCompletionConfirmed: result.turnCompletionConfirmed,
+      archiveThreadId: result.archiveThreadId,
       payload,
       rendered,
-      errorMessage: result.error?.message ?? null,
-      summary: firstMeaningfulLine(result.reviewText, `${reviewName} completed.`),
+      errorMessage: failure,
+      summary: failure ?? firstMeaningfulLine(result.reviewText, `${reviewName} completed.`),
       jobTitle: `Codex ${reviewName}`,
       jobClass: "review",
       targetLabel: target.label
@@ -177,6 +180,8 @@ export async function executeReviewRun(request) {
       parsed.parseError = `Invalid review shape: ${validationError}`;
     }
   }
+  const runtimeFailure = result.status === 0 ? null : result.error?.message || result.stderr || "Codex review failed.";
+  const failure = runtimeFailure ?? parsed.parseError;
   const payload = {
     review: reviewName,
     ...(notice ? { notice } : {}),
@@ -190,33 +195,35 @@ export async function executeReviewRun(request) {
     codex: {
       status: result.status,
       stderr: result.stderr,
+      errorMessage: failure,
       stdout: result.finalMessage,
       reasoning: result.reasoningSummary
     },
-    result: parsed.parsed,
+    result: runtimeFailure ? null : parsed.parsed,
     rawOutput: parsed.rawOutput,
     parseError: parsed.parseError,
     reasoningSummary: result.reasoningSummary
   };
 
   return {
-    exitStatus: result.status,
+    exitStatus: failure ? 1 : 0,
     threadId: result.threadId,
     turnId: result.turnId,
     resolved: result.resolved,
     appServerExited: result.appServerExited,
     turnCompletionConfirmed: result.turnCompletionConfirmed,
+    archiveThreadId: result.archiveThreadId,
     payload,
     rendered: prependNotice(
-      renderReviewResult(parsed, {
+      runtimeFailure ? renderIncompleteResult("failed", runtimeFailure, parsed.rawOutput) : renderReviewResult(parsed, {
         reviewLabel: reviewName,
         targetLabel: context.target.label,
         reasoningSummary: result.reasoningSummary
       }),
       notice
     ),
-    errorMessage: result.error?.message ?? null,
-    summary: parsed.parsed?.summary ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
+    errorMessage: failure,
+    summary: failure ?? parsed.parsed?.summary ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
     jobTitle: `Codex ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label
@@ -261,17 +268,10 @@ export async function handleReviewCommand(argv, config) {
   }
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
-  // 2. model and effort
-  const model = normalizeRequestedModel(options.model);
-  const effort = normalizeReasoningEffort(options.effort, model);
-  // 3. --config and --turn-timeout-ms
+  // Validate flags and target before resolving aliases through Codex.
   const configOverrides = parseConfigOverrides(options.config);
   const turnTimeoutMs = parseTimeoutOption(options["turn-timeout-ms"], "--turn-timeout-ms");
-  // 4. git repository, scope, --base
   const target = resolveReviewTarget(cwd, { base: options.base, scope: options.scope });
-  // 5. codex (before 1.5.0 this ran inside the run and left a failed record)
-  ensureCodexAvailable(cwd);
-  // 6. the reviewer and, for the built-in one, its target
   const focusText = positionals.join(" ").trim();
   const reviewName = config.reviewName === "Review" && focusText ? "Adversarial Review" : config.reviewName;
   const notice = reviewName === config.reviewName ? null : REVIEW_FOCUS_NOTICE;
@@ -279,6 +279,9 @@ export async function handleReviewCommand(argv, config) {
     validateNativeReviewRequest(target);
   }
 
+  ensureCodexAvailable(cwd);
+  const model = await normalizeRequestedModel(options.model, reviewName === "Review" ? cwd : workspaceRoot, configOverrides);
+  const effort = normalizeReasoningEffort(options.effort, model);
   const metadata = buildReviewJobMetadata(reviewName, target);
   const job = {
     ...createCompanionJob({

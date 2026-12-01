@@ -31,8 +31,8 @@ test("hidden models never resolve from an alias and exact slugs pass through", (
 });
 
 test("hardcoded fallback applies only without a catalogue", () => {
-  assert.equal(resolveModelAlias("sol", []), "gpt-6-sol");
-  assert.equal(resolveModelAlias("mini", catalog), "gpt-5.4-mini");
+  assert.equal(resolveModelAlias("sol", []), "gpt-6.2-sol");
+  assert.equal(resolveModelAlias("mini", catalog), "mini");
 });
 
 test("supportedEfforts reports the catalogue list or null for unknown models", () => {
@@ -123,11 +123,16 @@ test("resolveModelAlias trims input, rejects blanks and orders by priority then 
   assert.equal(resolveModelAlias(undefined, entries), null);
   assert.equal(resolveModelAlias("Unknown", entries), "Unknown");
   assert.equal(resolveModelAlias("spark", []), "gpt-5.3-codex-spark");
-  assert.equal(resolveModelAlias("astra", []), "gpt-6-astra");
+  assert.equal(resolveModelAlias("astra", []), "gpt-6.2-astra");
   assert.equal(resolveModelAlias("luna", []), "gpt-6-luna");
   assert.equal(resolveModelAlias("terra", []), "gpt-5.6-terra");
 });
 
 test("supportedEfforts returns null for a model with no listed efforts", () => {
   assert.equal(supportedEfforts("gpt-x", [{ slug: "gpt-x", visibility: "list", priority: 1, efforts: [] }]), null);
+});
+
+test("catalogue orders two-digit minor versions numerically", () => {
+  const entries = ["gpt-6.9-sol", "gpt-6.10-sol"].map((slug) => ({ slug, priority: 1, visibility: "list", efforts: [] }));
+  assert.equal(resolveModelAlias("sol", entries), "gpt-6.10-sol");
 });

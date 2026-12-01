@@ -1,9 +1,11 @@
 ---
 description: Show active and recent Codex jobs for this repository, including review-gate status
-argument-hint: '[job-id] [--wait] [--timeout-ms <ms>] [--all] [--output <new-path>]'
+argument-hint: '[job-id] [--cwd <workspace>] [--wait] [--timeout-ms <ms>] [--all] [--output <new-path>]'
 disable-model-invocation: true
 allowed-tools: Bash(node:*)
 ---
+
+Use `--cwd <workspace>` if the job started in a different workspace.
 
 Run the Codex status command with the Bash tool (the `allowed-tools` frontmatter above permits it), then format the output as described below:
 

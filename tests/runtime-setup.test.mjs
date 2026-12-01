@@ -73,7 +73,7 @@ test("setup trusts app-server API key auth even when login status alone would fa
   assert.match(payload.auth.detail, /API key configured \(unverified\)/);
 });
 
-test("setup is ready when the active provider does not require OpenAI login", () => {
+test("setup reports unconfirmed model readiness when a local provider does not require OpenAI login", () => {
   const binDir = makeTempDir();
   installFakeCodex(binDir, "provider-no-auth");
 
@@ -84,14 +84,16 @@ test("setup is ready when the active provider does not require OpenAI login", ()
 
   assert.equal(result.status, 0, result.stderr);
   const payload = JSON.parse(result.stdout);
-  assert.equal(payload.ready, true);
+  assert.equal(payload.ready, false);
+  assert.equal(payload.toolingReady, true);
+  assert.equal(payload.modelCheck.status, "unknown");
   assert.equal(payload.auth.loggedIn, true);
   assert.equal(payload.auth.authMethod, null);
   assert.equal(payload.auth.source, "app-server");
   assert.match(payload.auth.detail, /configured and does not require OpenAI authentication/i);
 });
 
-test("setup treats custom providers with app-server-ready config as ready", () => {
+test("setup reports unconfirmed model readiness for a custom provider", () => {
   const binDir = makeTempDir();
   installFakeCodex(binDir, "env-key-provider");
 
@@ -102,7 +104,9 @@ test("setup treats custom providers with app-server-ready config as ready", () =
 
   assert.equal(result.status, 0, result.stderr);
   const payload = JSON.parse(result.stdout);
-  assert.equal(payload.ready, true);
+  assert.equal(payload.ready, false);
+  assert.equal(payload.toolingReady, true);
+  assert.equal(payload.modelCheck.status, "unknown");
   assert.equal(payload.auth.loggedIn, true);
   assert.equal(payload.auth.authMethod, null);
   assert.equal(payload.auth.source, "app-server");
@@ -201,6 +205,10 @@ test("commands lazily start and reuse one shared app-server after first use", as
   if (!brokerSession) {
     return;
   }
+
+  const setup = run(process.execPath, [SCRIPT, "setup", "--json"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(JSON.parse(setup.stdout).ready, true, setup.stdout);
 
   const adversarial = run(process.execPath, [SCRIPT, "adversarial-review"], {
     cwd: repo,
@@ -302,4 +310,40 @@ test("setup and status honor --cwd when reading shared session runtime", () => {
   const payload = JSON.parse(setup.stdout);
   assert.equal(payload.sessionRuntime.mode, "shared");
   assert.equal(payload.sessionRuntime.endpoint, "unix:/tmp/fake-broker.sock");
+});
+
+test("setup checks a requested alias against the provider catalog", () => {
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const result = run(process.execPath, [SCRIPT, "setup", "--model", "astra", "--json"], { cwd: ROOT, env: buildEnv(binDir) });
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.ready, false);
+  assert.equal(payload.toolingReady, true);
+  assert.equal(payload.provider, "openai");
+  assert.deepEqual(payload.modelCheck, { model: "gpt-6-astra", status: "not-listed" });
+  assert.equal(payload.aliasChecks.sol.status, "listed");
+});
+
+test("setup returns unknown if app-server initialize never answers", { timeout: 20_000 }, () => {
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "initialize-stalls");
+  const result = run(process.execPath, [SCRIPT, "setup", "--json"], { cwd: ROOT, env: buildEnv(binDir), timeout: 15000 });
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.ready, false);
+  assert.equal(payload.modelCheck.status, "unknown");
+  assert.match(payload.auth.detail, /initialize timed out/);
+});
+
+test("setup preserves provider information when model listing fails", () => {
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "model-list-fails");
+  const result = run(process.execPath, [SCRIPT, "setup", "--json"], { cwd: ROOT, env: buildEnv(binDir) });
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.provider, "openai");
+  assert.equal(payload.toolingReady, true);
+  assert.equal(payload.ready, false);
+  assert.equal(payload.modelCheck.status, "unknown");
 });

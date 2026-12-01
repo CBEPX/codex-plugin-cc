@@ -500,7 +500,7 @@ test("cancelling an awaited job ends the await with exit 1 and leaves a readable
   assert.equal(await exited, 1);
 
   const stored = run(process.execPath, [SCRIPT, "result", jobId, "--json"], { cwd: repo, env });
-  assert.equal(stored.status, 0, stored.stderr);
+  assert.equal(stored.status, 1, stored.stderr);
   assert.equal(JSON.parse(stored.stdout).job.status, "cancelled", jobDiagnostics(repo, jobId));
 });
 
@@ -542,7 +542,7 @@ test("a direct cancel skips the interrupt, and the cancellation survives a worke
 
   await waitFor(() => !isAlive(running.pid));
   const stored = run(process.execPath, [SCRIPT, "result", jobId, "--json"], { cwd: repo, env: buildEnv(binDir) });
-  assert.equal(stored.status, 0, stored.stderr);
+  assert.equal(stored.status, 1, stored.stderr);
   assert.equal(JSON.parse(stored.stdout).job.status, "cancelled", jobDiagnostics(repo, jobId));
 });
 

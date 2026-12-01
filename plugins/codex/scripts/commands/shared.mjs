@@ -64,14 +64,16 @@ export function ensureCodexAvailable(cwd) {
 }
 
 export async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
-  const timeoutMs = Math.max(0, Number(options.timeoutMs) || DEFAULT_STATUS_WAIT_TIMEOUT_MS);
-  const pollIntervalMs = Math.max(100, Number(options.pollIntervalMs) || DEFAULT_STATUS_POLL_INTERVAL_MS);
-  const deadline = Date.now() + timeoutMs;
-  let snapshot = buildSingleJobSnapshot(cwd, reference);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_STATUS_WAIT_TIMEOUT_MS;
+  const pollIntervalMs = Math.max(100, options.pollIntervalMs ?? DEFAULT_STATUS_POLL_INTERVAL_MS);
+  const deadline = performance.now() + timeoutMs;
+  const remainingMs = () => Math.max(0, Math.floor(deadline - performance.now()));
+  let snapshot = buildSingleJobSnapshot(cwd, reference, { remainingMs });
+  const jobId = snapshot.job.id;
 
-  while (isActiveJobStatus(snapshot.job.status) && Date.now() < deadline) {
-    await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
-    snapshot = buildSingleJobSnapshot(cwd, reference);
+  while (isActiveJobStatus(snapshot.job.status) && remainingMs() > 0) {
+    await sleep(Math.min(pollIntervalMs, remainingMs(), 2_147_483_647));
+    snapshot = buildSingleJobSnapshot(cwd, jobId, { remainingMs });
   }
 
   return {
@@ -81,8 +83,13 @@ export async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
   };
 }
 
-function buildResumeWaitCommand(jobId) {
-  return `node "${COMPANION_SCRIPT}" result ${jobId} --wait --timeout-ms ${DEFAULT_AWAIT_TIMEOUT_MS}`;
+function quoteBash(value) {
+  return `'${String(value).replaceAll("'", "'\"'\"'")}'`;
+}
+
+function buildResumeWaitCommand({ job, workspaceRoot }) {
+  const id = /^[a-z0-9-]+$/i.test(job.id) ? job.id : quoteBash(job.id);
+  return `node ${quoteBash(COMPANION_SCRIPT)} result --cwd ${quoteBash(workspaceRoot)} --wait --timeout-ms ${DEFAULT_AWAIT_TIMEOUT_MS} -- ${id}`;
 }
 
 // Every "the job outlived this command" exit looks the same: the lead-in, the
@@ -91,7 +98,7 @@ function buildResumeWaitCommand(jobId) {
 // a bounded summary, or the full payload exported. Without it (`result --wait`,
 // `task --await`) the hint prints in full, as in 1.4.3.
 function outputActiveJobHint(snapshot, leadIn, asJson, readView = null) {
-  const resumeCommand = buildResumeWaitCommand(snapshot.job.id);
+  const resumeCommand = buildResumeWaitCommand(snapshot);
   const payload = { ...snapshot, resumeCommand };
   if (readView) {
     // Rendered from the projection, never the captured strings, so a long
@@ -105,42 +112,38 @@ function outputActiveJobHint(snapshot, leadIn, asJson, readView = null) {
       { ...readView, asJson, summary: true, nextStep: resultNextStep(snapshot.job.id) }
     );
   } else {
-    outputCommandResult(payload, `${leadIn} Re-run: ${resumeCommand}\n`, asJson);
+    const progress = snapshot.job.progressPreview?.at(-1);
+    const detail = progress ? `\nLast progress: ${progress}` : "";
+    outputCommandResult(payload, `${leadIn}${detail}\nRe-run: ${resumeCommand}\n`, asJson);
   }
   process.exitCode = 3;
 }
 
-// Waits for a job to reach a terminal status and returns its id. On timeout it
-// prints the re-run hint, sets exit code 3 and returns null, so the caller
-// (`task --await`, `result --wait`) hands control back before Claude Code's
-// Bash timeout kills it mid-run.
+// A terminal snapshot also carries the workspace and id resolved by the wait.
 export async function waitForTerminalJobOrHint(cwd, reference, options = {}) {
   const snapshot = await waitForSingleJobSnapshot(cwd, reference, {
-    timeoutMs: Number(options.timeoutMs ?? DEFAULT_AWAIT_TIMEOUT_MS),
+    timeoutMs: options.timeoutMs ?? DEFAULT_AWAIT_TIMEOUT_MS,
     pollIntervalMs: DEFAULT_AWAIT_POLL_INTERVAL_MS
   });
-  if (!snapshot.waitTimedOut) {
-    return snapshot.job.id;
-  }
+  if (!snapshot.waitTimedOut) return snapshot;
 
   outputActiveJobHint(snapshot, `Still running: job ${snapshot.job.id}.`, options.json);
   return null;
 }
 
-// Prints what `result <reference> --wait` prints — the awaited task path reuses
-// it so both commands stay on one rendering — and returns the resolved job.
-// Without a `readView` the output is exactly that full record.
-// `readView` (only `result` without `--wait` passes one) bounds the output to
-// PUBLIC_READ_BYTES or exports it (rows 3, 4, 7); `result --wait` and
-// `task --await` pass none and print the full record (rows 5, 6).
 export function outputJobResult(cwd, reference, asJson, readView = null) {
-  const { workspaceRoot, job } = resolveResultJob(cwd, reference);
-  if (isActiveJobStatus(job.status)) {
-    outputActiveJobHint(buildSingleJobSnapshot(cwd, job.id), `Job ${job.id} is still ${job.status}.`, asJson, readView);
-    return job;
+  let snapshot = typeof reference === "string" ? resolveResultJob(cwd, reference) : reference;
+  if (isActiveJobStatus(snapshot.job.status)) {
+    snapshot = buildSingleJobSnapshot(cwd, snapshot.job.id);
+    if (isActiveJobStatus(snapshot.job.status)) {
+      outputActiveJobHint(snapshot, `Job ${snapshot.job.id} is still ${snapshot.job.status}.`, asJson, readView);
+      return;
+    }
   }
 
+  const { workspaceRoot, job } = snapshot;
   const storedJob = readStoredJob(workspaceRoot, job.id);
+  if (job.status !== "completed") process.exitCode = 1;
   if (readView) {
     outputReadView(
       { job, storedJob },
@@ -150,7 +153,6 @@ export function outputJobResult(cwd, reference, asJson, readView = null) {
   } else {
     outputCommandResult({ job, storedJob }, renderStoredJobResult(job, storedJob), asJson);
   }
-  return job;
 }
 
 export function renderQueuedLaunch(payload) {

@@ -209,7 +209,7 @@ export function cleanupSessionJobs(cwd, sessionId, lockWaitMs, remainingMs, deps
 
     saveState(workspaceRoot, {
       ...state,
-      jobs: state.jobs.filter((job) => job.sessionId !== sessionId || job.background || kept.has(job.id))
+      jobs: state.jobs.filter((job) => job.sessionId !== sessionId || job.background || job.archiveThreadId || kept.has(job.id))
     });
   }, { waitMs: lockWaitMs });
 }

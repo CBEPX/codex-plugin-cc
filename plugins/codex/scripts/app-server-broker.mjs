@@ -10,6 +10,8 @@ import { BROKER_BUSY_RPC_CODE, buildJsonRpcError, CodexAppServerClient } from ".
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
 import { clearBrokerSessionIfEndpoint, registerBrokerProcess } from "./lib/broker-lifecycle.mjs";
 
+const SUBSCRIBING_METHODS = new Set(["thread/start", "thread/resume", "thread/fork"]);
+const UNSUBSCRIBE_TIMEOUT_MS = 2000;
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
 
 // Broker-side idle timeout. When no client has been connected for this long the
@@ -102,7 +104,12 @@ async function main() {
   writePidFile(pidFile);
 
   const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
-  let activeRequestSocket = null;
+  let activeRequest = null;
+  const threadOwners = new Map();
+  const socketThreads = new Map();
+  const pendingResumes = new Map();
+  const unsubscribes = new Map();
+  let supportsUnsubscribe = true;
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
   const sockets = new Set();
@@ -136,8 +143,13 @@ async function main() {
   }
 
   function clearSocketOwnership(socket) {
-    if (activeRequestSocket === socket) {
-      activeRequestSocket = null;
+    if (activeRequest?.socket === socket) {
+      activeRequest = null;
+    }
+    const threads = socketThreads.get(socket);
+    socketThreads.delete(socket);
+    for (const threadId of threads ?? []) {
+      releaseThread(socket, threadId);
     }
     if (activeStreamSocket === socket) {
       activeStreamSocket = null;
@@ -145,20 +157,71 @@ async function main() {
     }
   }
 
-  function routeNotification(message) {
-    const target = activeRequestSocket ?? activeStreamSocket;
-    if (!target) {
+  function unsubscribeOrphan(threadId) {
+    if (!supportsUnsubscribe || shutdownPromise || appClient.closed || threadOwners.has(threadId) ||
+        pendingResumes.has(threadId) || unsubscribes.has(threadId)) {
       return;
     }
+    const cleanup = appClient.request("thread/unsubscribe", { threadId }, { timeoutMs: UNSUBSCRIBE_TIMEOUT_MS })
+      .catch((error) => {
+        if (error.rpcCode === -32601) {
+          supportsUnsubscribe = false;
+        } else if (!shutdownPromise) {
+          process.stderr.write(`[broker] thread unsubscribe failed: ${error.message}\n`);
+          throw error;
+        }
+      });
+    unsubscribes.set(threadId, cleanup);
+    void cleanup.catch(() => {}).finally(() => {
+      unsubscribes.delete(threadId);
+    });
+  }
+
+  function claimThread(socket, threadId) {
+    if (!threadId) return;
+    if (!sockets.has(socket)) {
+      unsubscribeOrphan(threadId);
+      return;
+    }
+    if (!socketThreads.has(socket)) socketThreads.set(socket, new Set());
+    if (!threadOwners.has(threadId)) threadOwners.set(threadId, new Set());
+    socketThreads.get(socket).add(threadId);
+    threadOwners.get(threadId).add(socket);
+  }
+
+  function releaseThread(socket, threadId) {
+    const owners = threadOwners.get(threadId);
+    socketThreads.get(socket)?.delete(threadId);
+    if (!owners?.delete(socket) || owners.size) return;
+    threadOwners.delete(threadId);
+    unsubscribeOrphan(threadId);
+  }
+
+  function routeNotification(message) {
+    const params = message.params;
+    const thread = message.method === "thread/started" ? params?.thread : null;
+    const parentId = thread?.parentThreadId ?? thread?.source?.subagent?.thread_spawn?.parent_thread_id;
+    for (const owner of threadOwners.get(parentId) ?? []) claimThread(owner, thread.id);
+
+    const target = activeRequest?.socket ?? activeStreamSocket;
+    if (!target) return;
+
+    const threadId = params?.threadId ?? thread?.id;
+    const owners = threadOwners.get(threadId);
+    if (owners && !owners.has(target)) return;
+    if (threadId && !owners && message.method !== "thread/started" &&
+        !activeRequest?.streaming && !activeStreamThreadIds?.has(threadId)) return;
+    const item = params?.item;
+    if (owners?.has(target) && item?.type === "collabAgentToolCall") {
+      for (const childId of item.receiverThreadIds ?? []) claimThread(target, childId);
+    }
+
     send(target, message);
-    if (message.method === "turn/completed" && activeStreamSocket === target) {
-      const threadId = message.params?.threadId ?? null;
-      if (!threadId || !activeStreamThreadIds || activeStreamThreadIds.has(threadId)) {
+    if (message.method === "turn/completed") {
+      if (activeRequest?.streaming && threadId) activeRequest.completed.add(threadId);
+      if (activeStreamSocket === target && (threadId ? activeStreamThreadIds?.has(threadId) : true)) {
         activeStreamSocket = null;
         activeStreamThreadIds = null;
-        if (activeRequestSocket === target) {
-          activeRequestSocket = null;
-        }
       }
     }
   }
@@ -264,131 +327,149 @@ async function main() {
     socket.setEncoding("utf8");
     let buffer = "";
 
-    socket.on("data", async (chunk) => {
+    socket.on("data", (chunk) => {
       buffer += chunk;
-      let newlineIndex = buffer.indexOf("\n");
-      while (newlineIndex !== -1) {
+      let newlineIndex;
+      while ((newlineIndex = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, newlineIndex);
         buffer = buffer.slice(newlineIndex + 1);
-        newlineIndex = buffer.indexOf("\n");
+        void handleRequest(line).catch((error) => {
+          process.stderr.write(`[broker] client request failed: ${error.message}\n`);
+          socket.destroy();
+        });
+      }
+    });
 
-        if (!line.trim()) {
-          continue;
-        }
+    async function handleRequest(line) {
+      if (!line.trim()) {
+        return;
+      }
 
-        let message;
-        try {
-          message = JSON.parse(line);
-        } catch (error) {
-          send(socket, {
-            id: null,
-            error: buildJsonRpcError(-32700, `Invalid JSON: ${error.message}`)
-          });
-          continue;
-        }
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch (error) {
+        send(socket, {
+          id: null,
+          error: buildJsonRpcError(-32700, `Invalid JSON: ${error.message}`)
+        });
+        return;
+      }
 
-        if (message.id !== undefined && message.method === "initialize") {
-          send(socket, {
-            id: message.id,
-            result: {
-              userAgent: "codex-companion-broker"
-            }
-          });
-          continue;
-        }
+      if (!message || typeof message !== "object" || Array.isArray(message)) {
+        send(socket, { id: null, error: buildJsonRpcError(-32600, "Invalid Request") });
+        return;
+      }
 
-        if (message.method === "initialized" && message.id === undefined) {
-          continue;
-        }
-
-        if (message.id !== undefined && message.method === "broker/shutdown") {
-          // The caller (a SessionEnd hook) decides to shut the broker down from a
-          // snapshot of the job index, and another session can enqueue a job and
-          // connect in the gap between that snapshot and this request. Only the
-          // broker knows whether it is actually idle, so it refuses while anyone
-          // else is connected at all: a client is a client from the moment it is
-          // accepted, and `CodexAppServerClient` connects before it writes its
-          // first line. The requester's own connection is the one that does not
-          // count. Refusing is fail-safe and costs nothing that the idle timer
-          // does not already cost — that timer is likewise held off by any open
-          // socket, so a client that hangs up lets both mechanisms proceed.
-          const busy =
-            (activeRequestSocket && activeRequestSocket !== socket) ||
-            (activeStreamSocket && activeStreamSocket !== socket) ||
-            [...sockets].some((other) => other !== socket);
-          if (busy) {
-            send(socket, { id: message.id, result: { busy: true } });
-            continue;
+      if (message.id !== undefined && message.method === "initialize") {
+        send(socket, {
+          id: message.id,
+          result: {
+            userAgent: "codex-companion-broker"
           }
-          // Test knob (Windows E2E only): acknowledge the shutdown and stay up,
-          // so SessionEnd has to go through the recorded-pid kill path.
-          if (process.platform === "win32" && process.env.CODEX_COMPANION_BROKER_HANG_ON_SHUTDOWN === "1") {
-            send(socket, { id: message.id, result: {} });
-            process.stderr.write("[broker] test knob: acknowledged shutdown, staying up\n");
-            continue;
-          }
+        });
+        return;
+      }
+
+      if (message.method === "initialized" && message.id === undefined) {
+        return;
+      }
+
+      if (message.id !== undefined && message.method === "broker/shutdown") {
+        // The caller (a SessionEnd hook) decides to shut the broker down from a
+        // snapshot of the job index, and another session can enqueue a job and
+        // connect in the gap between that snapshot and this request. Only the
+        // broker knows whether it is actually idle, so it refuses while anyone
+        // else is connected at all: a client is a client from the moment it is
+        // accepted, and `CodexAppServerClient` connects before it writes its
+        // first line. The requester's own connection is the one that does not
+        // count. Refusing is fail-safe and costs nothing that the idle timer
+        // does not already cost — that timer is likewise held off by any open
+        // socket, so a client that hangs up lets both mechanisms proceed.
+        const busy =
+          (activeRequest && activeRequest.socket !== socket) ||
+          (activeStreamSocket && activeStreamSocket !== socket) ||
+          [...sockets].some((other) => other !== socket);
+        if (busy) {
+          send(socket, { id: message.id, result: { busy: true } });
+          return;
+        }
+        // Test knob (Windows E2E only): acknowledge the shutdown and stay up,
+        // so SessionEnd has to go through the recorded-pid kill path.
+        if (process.platform === "win32" && process.env.CODEX_COMPANION_BROKER_HANG_ON_SHUTDOWN === "1") {
           send(socket, { id: message.id, result: {} });
-          await shutdownAndExit(server);
+          process.stderr.write("[broker] test knob: acknowledged shutdown, staying up\n");
+          return;
         }
+        send(socket, { id: message.id, result: {} });
+        await shutdownAndExit(server);
+        return;
+      }
 
-        if (message.id === undefined) {
-          continue;
-        }
+      if (message.id === undefined) {
+        return;
+      }
 
-        const allowInterruptDuringActiveStream =
-          isInterruptRequest(message) && activeStreamSocket && activeStreamSocket !== socket && !activeRequestSocket;
+      const isInterrupt = isInterruptRequest(message);
+      const streaming = STREAMING_METHODS.has(message.method);
+      if (!isInterrupt && (activeRequest || (activeStreamSocket && (activeStreamSocket !== socket || streaming)))) {
+        send(socket, { id: message.id, error: buildJsonRpcError(BROKER_BUSY_RPC_CODE, "Shared Codex broker is busy.") });
+        return;
+      }
 
-        if (
-          ((activeRequestSocket && activeRequestSocket !== socket) || (activeStreamSocket && activeStreamSocket !== socket)) &&
-          !allowInterruptDuringActiveStream
-        ) {
-          send(socket, {
-            id: message.id,
-            error: buildJsonRpcError(BROKER_BUSY_RPC_CODE, "Shared Codex broker is busy.")
-          });
-          continue;
-        }
-
-        if (allowInterruptDuringActiveStream) {
-          try {
-            const result = await appClient.request(message.method, message.params ?? {});
-            send(socket, { id: message.id, result });
-          } catch (error) {
-            send(socket, {
-              id: message.id,
-              error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
-            });
-          }
-          continue;
-        }
-
-        const isStreaming = STREAMING_METHODS.has(message.method);
-        activeRequestSocket = socket;
-
+      const params = message.params ?? {};
+      if (isInterrupt) {
         try {
-          const result = await appClient.request(message.method, message.params ?? {});
+          const result = await appClient.request(message.method, params);
           send(socket, { id: message.id, result });
-          if (isStreaming) {
-            activeStreamSocket = socket;
-            activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
-          }
-          if (activeRequestSocket === socket) {
-            activeRequestSocket = null;
-          }
         } catch (error) {
-          send(socket, {
-            id: message.id,
-            error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
-          });
-          if (activeRequestSocket === socket) {
-            activeRequestSocket = null;
+          send(socket, { id: message.id, error: buildJsonRpcError(error.rpcCode ?? -32000, error.message) });
+        }
+        return;
+      }
+      if (message.method === "thread/unsubscribe") {
+        releaseThread(socket, params.threadId);
+        send(socket, { id: message.id, result: { status: "unsubscribed" } });
+        return;
+      }
+
+      const request = { socket, streaming, completed: new Set() };
+      activeRequest = request;
+      const resumeId = message.method === "thread/resume" ? params.threadId : null;
+      const archiveId = message.method === "thread/archive" ? params.threadId : null;
+      if (resumeId) pendingResumes.set(resumeId, (pendingResumes.get(resumeId) ?? 0) + 1);
+      try {
+        if (archiveId && (threadOwners.has(archiveId) || pendingResumes.has(archiveId) || activeStreamThreadIds?.has(archiveId))) {
+          send(socket, { id: message.id, error: buildJsonRpcError(BROKER_BUSY_RPC_CODE, "Thread still has a broker owner.") });
+          return;
+        }
+        if (resumeId || archiveId) await unsubscribes.get(resumeId ?? archiveId);
+        if (!sockets.has(socket)) return;
+        const result = await appClient.request(message.method, params);
+        if (SUBSCRIBING_METHODS.has(message.method)) claimThread(socket, result?.thread?.id);
+        if (message.method === "review/start") claimThread(socket, result?.reviewThreadId);
+        if (streaming && activeRequest === request && (!result?.turn?.status || result.turn.status === "inProgress")) {
+          const threadIds = buildStreamThreadIds(message.method, params, result);
+          if (![...threadIds].some((id) => request.completed.has(id))) {
+            activeStreamSocket = socket;
+            activeStreamThreadIds = threadIds;
           }
-          if (activeStreamSocket === socket && !isStreaming) {
-            activeStreamSocket = null;
+        }
+        send(socket, { id: message.id, result });
+      } catch (error) {
+        send(socket, { id: message.id, error: buildJsonRpcError(error.rpcCode ?? -32000, error.message) });
+      } finally {
+        if (activeRequest === request) activeRequest = null;
+        if (resumeId) {
+          const remaining = pendingResumes.get(resumeId) - 1;
+          if (remaining > 0) pendingResumes.set(resumeId, remaining);
+          else {
+            pendingResumes.delete(resumeId);
+            if (!sockets.has(socket)) unsubscribeOrphan(resumeId);
           }
         }
       }
-    });
+    }
 
     socket.on("close", () => {
       sockets.delete(socket);

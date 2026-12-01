@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import process from "node:process";
 
 import {
   maybePrintCommandHelp,
@@ -25,6 +24,7 @@ import { isActiveJobStatus } from "../lib/job-status.mjs";
 import { listJobs } from "../lib/state.mjs";
 import { sortJobsNewestFirst } from "../lib/job-control.mjs";
 import { filterJobsForSession, getCurrentSessionId, reapDeadJobs } from "../lib/tracked-jobs.mjs";
+import { lastArchivedTask } from "../lib/thread-archive.mjs";
 import { resolveWorkspaceRoot } from "../lib/workspace.mjs";
 import { renderTaskResult, shorten } from "../lib/render.mjs";
 import {
@@ -61,7 +61,7 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
     throw new Error(`Task ${activeTask.id} is still running. Use /codex:status before continuing it.`);
   }
 
-  const trackedTask = findLatestResumableTaskJob(visibleJobs);
+  const trackedTask = findLatestResumableTaskJob(visibleJobs) ?? lastArchivedTask(workspaceRoot, sessionId);
   if (trackedTask) {
     return { id: trackedTask.threadId };
   }
@@ -128,6 +128,7 @@ export async function executeTaskRun(request) {
     status: result.status,
     threadId: result.threadId,
     rawOutput,
+    errorMessage: failureMessage || null,
     touchedFiles: result.touchedFiles,
     reasoningSummary: result.reasoningSummary
   };
@@ -138,6 +139,7 @@ export async function executeTaskRun(request) {
     turnId: result.turnId,
     resolved: result.resolved,
     appServerExited: result.appServerExited,
+    archiveThreadId: result.archiveThreadId,
     payload,
     rendered,
     errorMessage: failureMessage || null,
@@ -240,8 +242,6 @@ export async function handleTask(argv) {
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
-  const model = normalizeRequestedModel(options.model);
-  const effort = normalizeReasoningEffort(options.effort, model);
   const configOverrides = parseConfigOverrides(options.config);
   // Every flag conflict is decided before the prompt is read: `--prompt-stdin`
   // blocks on an open stdin, so a usage error must never wait for EOF.
@@ -258,6 +258,9 @@ export async function handleTask(argv) {
   }
   const awaitTimeoutMs = parseTimeoutOption(options["await-timeout-ms"], "--await-timeout-ms");
   const turnTimeoutMs = parseTimeoutOption(options["turn-timeout-ms"], "--turn-timeout-ms");
+
+  const model = await normalizeRequestedModel(options.model, resumeLast ? null : workspaceRoot, configOverrides);
+  const effort = normalizeReasoningEffort(options.effort, model);
 
   const prompt = readTaskPrompt(cwd, options, positionals);
   // A `--prompt-stdin` prompt is already exactly what the caller typed; nothing
@@ -295,13 +298,11 @@ export async function handleTask(argv) {
       return;
     }
 
-    const jobId = await waitForTerminalJobOrHint(cwd, job.id, {
+    const snapshot = await waitForTerminalJobOrHint(cwd, job.id, {
       timeoutMs: awaitTimeoutMs,
       json: options.json
     });
-    if (jobId && outputJobResult(cwd, jobId, options.json).status !== "completed") {
-      process.exitCode = 1;
-    }
+    if (snapshot) outputJobResult(cwd, snapshot, options.json);
     return;
   }
 
@@ -338,7 +339,7 @@ export function handleTaskResumeCandidate(argv) {
   const workspaceRoot = resolveCommandWorkspace(options);
   const sessionId = getCurrentSessionId();
   const jobs = filterJobsForSession(sortJobsNewestFirst(reapDeadJobs(workspaceRoot, listJobs(workspaceRoot))));
-  const candidate = findLatestResumableTaskJob(jobs);
+  const candidate = findLatestResumableTaskJob(jobs) ?? lastArchivedTask(workspaceRoot, sessionId);
 
   const payload = {
     available: Boolean(candidate),

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
+import { archiveFinishedJob, ownedArchiveFields, rememberArchivableTask, retryPendingArchive } from "./thread-archive.mjs";
 import { isActiveJobStatus, isTerminalRecord } from "./job-status.mjs";
 import { getProcessIdentities, getProcessIdentity, isPidAlive, processCommandLine } from "./process.mjs";
 
@@ -72,7 +73,9 @@ export function appendLogBlock(logFile, title, body) {
   if (!logFile || !body) {
     return;
   }
-  fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`, "utf8");
+  // Indent lines that otherwise look like a top-level progress entry.
+  const text = String(body).trimEnd().replace(/^(?=\[\d{4}-\d{2}-\d{2}T)/gm, " ");
+  fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${text}\n`, "utf8");
 }
 
 export function createJobLogFile(workspaceRoot, jobId, title) {
@@ -218,6 +221,7 @@ export async function runTrackedJob(job, runner, options = {}) {
   }
 
   try {
+    await retryPendingArchive(job.workspaceRoot).catch(() => {});
     const execution = await runner();
     const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
     const completedAt = nowIso();
@@ -225,12 +229,14 @@ export async function runTrackedJob(job, runner, options = {}) {
     // has to say why: `status`/`result` read the reason off the record.
     const errorMessage = completionStatus === "failed" ? execution.errorMessage ?? null : null;
     const logFile = options.logFile ?? job.logFile ?? null;
+    const archive = ownedArchiveFields(execution.appServerExited === true ? execution.archiveThreadId : null);
     writeTerminalUnlessCancelled(job.workspaceRoot, job.id, logFile, () => {
       // `runningRecord` predates `turn/started`, which is where the progress
       // updater stored the transport; read it back so the final record keeps it.
       const stored = readStoredJob(job.workspaceRoot, job.id);
       writeJobFile(job.workspaceRoot, job.id, {
         ...runningRecord,
+        ...archive,
         transport: stored?.transport ?? runningRecord.transport ?? null,
         status: completionStatus,
         errorMessage,
@@ -254,6 +260,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         rendered: execution.rendered
       });
       upsertJob(job.workspaceRoot, {
+        ...archive,
         id: job.id,
         status: completionStatus,
         errorMessage,
@@ -268,6 +275,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         appServerExited: execution.appServerExited === true,
         completedAt
       });
+      rememberArchivableTask(job.workspaceRoot, runningRecord, archive, completedAt, completionStatus);
       removeJobPidFile(job.workspaceRoot, job.id);
       // Nothing revisits a terminal job, so this is the last chance to release a
       // payload the worker never consumed (a crash before the read, or one staged
@@ -275,6 +283,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       removeJobRequestFile(job.workspaceRoot, job.id);
     });
     appendLogBlock(logFile, "Final output", execution.rendered);
+    if (archive.archiveThreadId) await archiveFinishedJob(job.workspaceRoot, job.id).catch(() => {});
     return execution;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
