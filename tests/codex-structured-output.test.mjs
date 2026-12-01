@@ -180,6 +180,9 @@ test("review rejects an approval followed by incomplete structured output", () =
     BODY + "\n```json\n" + block.slice(0, -1) + "\n```",
     BODY + "\n```json\n" + block,
     BODY + "\n```jsonl\n" + block,
+    BODY + "\n```text\nFinal verdict:\n" + block + "\n```",
+    BODY + "\n[" + block + "]",
+    BODY + "\n```json\n[" + block + "]\n```",
     BODY + "\n" + block.replace('"findings":[]', '"findings":[0,]')
   ]) {
     const parsed = parseStructuredOutput(raw, {}, validateReviewResultShape);

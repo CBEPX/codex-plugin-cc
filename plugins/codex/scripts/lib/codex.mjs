@@ -1532,10 +1532,15 @@ function* extractJsonObjects(text, reportIncomplete = false) {
       depth += 1;
     } else if (char === "}" || char === "]") {
       depth -= 1;
-      if (depth === 0 && text[start] === "{") {
+      if (depth === 0 && (text[start] === "{" || reportIncomplete)) {
         const source = text.slice(start, index + 1);
         try {
-          yield JSON.parse(source);
+          const value = JSON.parse(source);
+          if (Array.isArray(value)) {
+            if (value.some((item) => item && typeof item === "object")) yield INCOMPLETE_REVIEW;
+          } else {
+            yield value;
+          }
         } catch {
           if (reportIncomplete && /^\{\s*"/.test(source)) yield INCOMPLETE_REVIEW;
         }
@@ -1566,8 +1571,14 @@ function* extractReviewCandidates(text) {
     }
     const body = text.slice(start, closing.index);
     const fenced = tryParseJson(body);
-    if (fenced.ok) yield fenced.value;
-    else if (jsonFence || /^\s*(?:\{\s*"|\[)/.test(body)) yield INCOMPLETE_REVIEW;
+    if (fenced.ok) {
+      yield fenced.value;
+      if (Array.isArray(fenced.value) && fenced.value.some((item) => item && typeof item === "object")) {
+        yield INCOMPLETE_REVIEW;
+      }
+    }
+    else if (!fenced.ok && jsonFence) yield INCOMPLETE_REVIEW;
+    else yield* extractJsonObjects(body, true);
     offset = closingPattern.lastIndex;
     openingPattern.lastIndex = offset;
   }
