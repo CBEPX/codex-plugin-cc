@@ -227,7 +227,14 @@ function spawnDetachedTaskWorker(cwd, jobId, logFile) {
   // An asynchronous spawn failure (ENOENT, EACCES) arrives as 'error'; unhandled,
   // it would crash the parent. enqueueBackgroundJob already turns the missing pid
   // into a failed record; this keeps the reason in the log.
-  child.on("error", (error) => appendLogLine(logFile, `Could not spawn the background Codex worker: ${error.message}`));
+  child.on("error", (error) => {
+    const message = `Could not spawn the background Codex worker: ${error.message}`;
+    try {
+      appendLogLine(logFile, message);
+    } catch {
+      process.stderr.write(`${message}\n`);
+    }
+  });
   child.unref();
   return child;
 }
@@ -339,7 +346,8 @@ export async function handleTaskWorker(argv, runners) {
   } catch (error) {
     // A JSON error quotes the start of the file, which may hold a --config
     // value: neither the record nor the log (this worker's stderr) gets it.
-    const reason = error instanceof SyntaxError ? "its request file is not valid JSON" : error instanceof Error ? error.message : String(error);
+    let reason = error instanceof Error ? error.message : String(error);
+    if (error instanceof SyntaxError) reason = "its request file is not valid JSON";
     const message = `worker could not start: ${reason}`;
     // Also removes the payload and the pid sidecar; keeps a terminal record.
     markJobDead(workspaceRoot, { ...storedJob, logFile }, message);

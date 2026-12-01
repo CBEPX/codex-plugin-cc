@@ -1792,9 +1792,45 @@ test("a background worker that cannot read its request file fails the job with t
   killJobWorkerAfter(t, repo, jobId);
   const failed = await waitFor(() => { const job = readJobRecord(repo, jobId); return job.status === "failed" ? job : null; });
   assert.equal(failed.errorMessage, "worker could not start: its request file is not valid JSON", jobDiagnostics(repo, jobId));
-  const log = fs.readFileSync(failed.logFile, "utf8");
-  assert.ok(log.includes(`Marked failed: ${failed.errorMessage}`), log);
+  const log = await waitFor(() => {
+    const text = fs.readFileSync(failed.logFile, "utf8");
+    return text.includes(`Marked failed: ${failed.errorMessage}`) ? text : null;
+  });
   assert.equal(log.includes("sk-corrupt-secret"), false, "the parser's text never reaches the log");
   assert.equal(fs.readFileSync(path.join(resolveStateDir(repo), "state.json"), "utf8").includes("sk-corrupt-secret"), false);
   assert.equal(fs.existsSync(resolveJobRequestFile(repo, jobId)), false, "the unreadable payload is removed");
+});
+
+test("a background worker records failure if its request path cannot be removed", { timeout: 60_000 }, async (t) => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const stateUrl = pathToFileURL(path.join(PLUGIN_ROOT, "scripts", "lib", "state.mjs")).href;
+  const preload = path.join(binDir, "directory-request.mjs");
+  fs.writeFileSync(preload, [
+    'const at = process.argv.indexOf("--job-id");',
+    'if (process.argv.includes("task-worker") && at !== -1) {',
+    `  const { resolveJobRequestFile } = await import(${JSON.stringify(stateUrl)});`,
+    '  const cwd = process.argv[process.argv.indexOf("--cwd") + 1];',
+    '  const fs = await import("node:fs");',
+    '  const file = resolveJobRequestFile(cwd, process.argv[at + 1]);',
+    '  fs.unlinkSync(file);',
+    '  fs.mkdirSync(file);',
+    '}'
+  ].join("\n"));
+  const env = buildEnv(binDir, { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${pathToFileURL(preload).href}`.trim() });
+  const launched = run(process.execPath, [SCRIPT, "task", "--background", "--json", "never runs"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  t.after(() => {
+    const file = resolveJobRequestFile(repo, jobId);
+    if (fs.statSync(file, { throwIfNoEntry: false })?.isDirectory()) fs.rmdirSync(file);
+  });
+  const failed = await waitFor(() => {
+    const job = readJobRecord(repo, jobId);
+    return job.status === "failed" ? job : null;
+  }, { timeoutMs: 12000 });
+  assert.match(failed.errorMessage, /^worker could not start: /, jobDiagnostics(repo, jobId));
+  assert.equal(failed.requestFile, resolveJobRequestFile(repo, jobId));
 });

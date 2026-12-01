@@ -344,12 +344,14 @@ function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
     return base;
   }
   const completedAt = nowIso();
-  // Nothing will ever read the private payload now, so it must not stay on disk
-  // (0600, possibly holding `--config` secrets) until the job is pruned. Only
-  // its path is cleared on the record: the values themselves are never lifted
-  // into the record or the state index, which `status`/`result` echo back.
-  removeJobRequestFile(workspaceRoot, jobSummary.id);
-  removeJobPidFile(workspaceRoot, jobSummary.id);
+  let requestFile = null;
+  try {
+    removeJobRequestFile(workspaceRoot, jobSummary.id);
+  } catch {
+    // Keep the path for later cleanup and persist the original failure.
+    requestFile = base.requestFile ?? null;
+    process.stderr.write(`[codex] Could not remove the private request for ${jobSummary.id}.\n`);
+  }
   const record = {
     ...base,
     status: "failed",
@@ -357,7 +359,7 @@ function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
     errorMessage,
     pid: null,
     pidIdentity: null,
-    requestFile: null,
+    requestFile,
     completedAt,
     // Keep updatedAt current so the reaped job sorts newest-first in the same
     // read that recorded it — otherwise a stale updatedAt can page it out of
@@ -371,10 +373,11 @@ function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
     phase: "failed",
     pid: null,
     pidIdentity: null,
-    requestFile: null,
+    requestFile,
     errorMessage,
     completedAt
   });
+  removeJobPidFile(workspaceRoot, jobSummary.id);
   appendLogLine(base.logFile ?? null, `Marked failed: ${errorMessage}`);
   return record;
 }
