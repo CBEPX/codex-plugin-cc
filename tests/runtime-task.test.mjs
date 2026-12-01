@@ -819,7 +819,7 @@ test("task --resume-last never puts model or effort into thread/resume config", 
   assert.equal(fakeState.lastTurnStart.effort, "max");
   // A hot broker rejoin would ignore the config/sandbox overrides, so the resume
   // must have run on a freshly spawned app-server process.
-  assert.equal(fakeState.appServerStarts, startsAfterFirst + 1);
+  assert.equal(fakeState.appServerStarts, startsAfterFirst + 2, "cold resume and separate archive client");
 });
 
 test("task --resume-last cold-resumes without a thread/resume model override", () => {
@@ -828,13 +828,13 @@ test("task --resume-last cold-resumes without a thread/resume model override", (
   const statePath = path.join(binDir, "fake-codex-state.json");
   installFakeCodex(binDir);
 
-  const first = run(process.execPath, [SCRIPT, "task", "--model", "sol", "--effort", "high", "first"], { cwd: repo, env: buildEnv(binDir) });
+  const first = run(process.execPath, [SCRIPT, "task", "--model", "sol", "--effort", "high", "first"], { cwd: repo, env: buildEnv(binDir, { FAKE_CODEX_DEFAULT_MODEL: "gpt-6.2-sol" }) });
   assert.equal(first.status, 0, first.stderr);
   const startsAfterFirst = JSON.parse(fs.readFileSync(statePath, "utf8")).appServerStarts;
 
-  const second = run(process.execPath, [SCRIPT, "task", "--resume-last", "--model", "sol", "--effort", "max", "again"], {
+  const second = run(process.execPath, [SCRIPT, "task", "--resume-last", "--model", "sol", "--effort", "high", "again"], {
     cwd: repo,
-    env: buildEnv(binDir)
+    env: buildEnv(binDir, { FAKE_CODEX_DEFAULT_MODEL: "gpt-6.2-sol" })
   });
   assert.equal(second.status, 0, second.stderr);
 
@@ -843,9 +843,9 @@ test("task --resume-last cold-resumes without a thread/resume model override", (
   // Codex restoring the thread's persisted model/provider/effort.
   assert.equal(fakeState.lastThreadResume.model, undefined);
   assert.equal(fakeState.lastThreadResume.config, null);
-  assert.equal(fakeState.appServerStarts, startsAfterFirst + 1);
-  assert.equal(fakeState.lastTurnStart.model, "gpt-6-sol");
-  assert.equal(fakeState.lastTurnStart.effort, "max");
+  assert.equal(fakeState.appServerStarts, startsAfterFirst + 3, "config probe, cold resume, and separate archive client");
+  assert.equal(fakeState.lastTurnStart.model, "gpt-6.2-sol");
+  assert.equal(fakeState.lastTurnStart.effort, "high");
 });
 
 test("task --background stores config overrides in the job request", () => {
@@ -1279,7 +1279,7 @@ test("task --await exits 3 with a resumable hint when the await timeout elapses"
   const env = buildEnv(binDir, { FAKE_CODEX_TURN_DELAY_MS: "3000" });
   const result = run(process.execPath, [SCRIPT, "task", "--await", "--await-timeout-ms", "500", "--prompt-stdin"], { cwd: repo, env, input: "slow task\n" });
   assert.equal(result.status, 3);
-  assert.match(result.stdout, /Still running: job task-[A-Za-z0-9_-]+\. Re-run: node .*result task-[A-Za-z0-9_-]+ --wait --timeout-ms 540000/);
+  assert.match(result.stdout, /Still running: job task-[A-Za-z0-9_-]+\.[\s\S]*Re-run: node .*result --cwd .* --wait --timeout-ms 540000 -- task-[A-Za-z0-9_-]+/);
   const jobId = result.stdout.match(/job (task-[A-Za-z0-9_-]+)/)[1];
 
   const timedOutJson = run(process.execPath, [SCRIPT, "result", jobId, "--wait", "--timeout-ms", "100", "--json"], { cwd: repo, env });
@@ -1288,7 +1288,7 @@ test("task --await exits 3 with a resumable hint when the await timeout elapses"
   assert.ok(["queued", "running"].includes(snapshot.job.status), snapshot.job.status);
   assert.match(
     snapshot.resumeCommand,
-    new RegExp(`^node ".*codex-companion\\.mjs" result ${jobId} --wait --timeout-ms 540000$`)
+    new RegExp(`^node .*codex-companion\\.mjs.* result --cwd .* --wait --timeout-ms 540000 -- ${jobId}$`)
   );
 
   const done = run(process.execPath, [SCRIPT, "result", jobId, "--wait", "--timeout-ms", "20000"], { cwd: repo, env });
@@ -1392,7 +1392,7 @@ test("task rejects contradictory await and prompt flag combinations", () => {
   assert.match(missingWaitTimeout.stderr, /--timeout-ms requires --wait/);
 });
 
-test("task --await reports a failed job with exit 1 while result stays exit 0", () => {
+test("task --await and result report a failed job with exit 1", () => {
   const repo = seededRepo();
   const binDir = makeTempDir();
   installFakeCodex(binDir, "turn-start-fails");
@@ -1406,7 +1406,7 @@ test("task --await reports a failed job with exit 1 while result stays exit 0", 
   assert.match(out.storedJob.errorMessage, /turn\/start failed after thread resolution/);
 
   const stored = run(process.execPath, [SCRIPT, "result", out.job.id], { cwd: repo, env: buildEnv(binDir) });
-  assert.equal(stored.status, 0, stored.stderr);
+  assert.equal(stored.status, 1, stored.stderr);
   assert.match(stored.stdout, /turn\/start failed after thread resolution/);
 });
 
@@ -1614,7 +1614,7 @@ test("a server-side turn failure that terminates normally still records an error
   assert.equal(launched.status, 0, launched.stderr);
   const jobId = JSON.parse(launched.stdout).jobId;
   const done = run(process.execPath, [SCRIPT, "result", jobId, "--wait", "--timeout-ms", "15000", "--json"], { cwd: repo, env: buildEnv(binDir) });
-  assert.equal(done.status, 0, done.stderr);
+  assert.equal(done.status, 1, done.stderr);
   const status = run(process.execPath, [SCRIPT, "status", jobId], { cwd: repo, env: buildEnv(binDir) });
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /\| failed \|/);
@@ -1634,7 +1634,7 @@ test("a failed turn whose turn/completed arrives late is still recorded as faile
   assert.equal(launched.status, 0, launched.stderr);
   const jobId = JSON.parse(launched.stdout).jobId;
   const done = run(process.execPath, [SCRIPT, "result", jobId, "--wait", "--timeout-ms", "15000", "--json"], { cwd: repo, env });
-  assert.equal(done.status, 0, done.stderr);
+  assert.equal(done.status, 1, done.stderr);
   assert.equal(JSON.parse(done.stdout).job.status, "failed");
   assert.match(JSON.parse(done.stdout).job.errorMessage ?? "", /Codex turn ended with status "failed"/);
 });
@@ -1672,7 +1672,7 @@ test("a transport that exits after the final answer ends a brokered background j
   assert.equal(launched.status, 0, launched.stderr);
   const jobId = JSON.parse(launched.stdout).jobId;
   const done = run(process.execPath, [SCRIPT, "result", jobId, "--wait", "--timeout-ms", "20000", "--json"], { cwd: repo, env, timeout: 40000 });
-  assert.equal(done.status, 0, done.stderr);
+  assert.equal(done.status, 1, done.stderr);
   const job = JSON.parse(done.stdout).job;
   assert.equal(job.status, "failed");
   assert.match(job.errorMessage ?? "", /exited|closed/i);
@@ -1833,4 +1833,89 @@ test("a background worker records failure if its request path cannot be removed"
   }, { timeoutMs: 12000 });
   assert.match(failed.errorMessage, /^worker could not start: /, jobDiagnostics(repo, jobId));
   assert.equal(failed.requestFile, resolveJobRequestFile(repo, jobId));
+});
+
+test("task prefers the effective Sol model over an older catalog match", () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const env = buildEnv(binDir, { FAKE_CODEX_DEFAULT_MODEL: "gpt-6.2-sol" });
+  const result = run(process.execPath, [SCRIPT, "task", "--json", "--model", "sol", "hello"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8")).lastTurnStart.model, "gpt-6.2-sol");
+});
+
+test("task preserves its final answer when a later async item arrives", () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "async-after-final");
+  const result = run(process.execPath, [SCRIPT, "task", "hello"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Handled the requested task/);
+  assert.doesNotMatch(result.stdout, /Async question/);
+});
+
+test("awaited failure prints the provider error before partial output", () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "provider-error-after-progress");
+  const env = buildEnv(binDir);
+  const result = run(process.execPath, [SCRIPT, "task", "--await", "hello"], { cwd: repo, env });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /unknown model gpt-6.2-astra[\s\S]*Partial output:[\s\S]*Working on it/);
+  assert.match(result.stdout, /Codex session ID: thr_/);
+});
+
+test("late successful completion after a turn deadline still records failure", { timeout: 30_000 }, () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "complete-on-interrupt");
+  const env = buildEnv(binDir, { FAKE_CODEX_TURN_DELAY_MS: "15000" });
+  const result = run(process.execPath, [SCRIPT, "task", "--await", "--json", "--turn-timeout-ms", "500", "hello"], { cwd: repo, env });
+  assert.equal(result.status, 1, result.stderr);
+  const { job } = JSON.parse(result.stdout);
+  assert.equal(job.status, "failed");
+  assert.match(job.errorMessage, /turn timed out after 500 ms/);
+});
+
+
+test("task bounds a turn/start RPC that never answers", { timeout: 10000 }, () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "turn-start-silent");
+  const env = buildEnv(binDir);
+  const result = run(process.execPath, [SCRIPT, "task", "--json", "--write", "--turn-timeout-ms", "200", "hello"], {
+    cwd: repo,
+    env,
+    timeout: 4000
+  });
+  assert.equal(result.status, 1, result.error?.message ?? result.stderr);
+  assert.match(result.stdout + result.stderr, /timed out after 200 ms/);
+  const job = readJobRecord(repo);
+  assert.equal(job.transport, "direct");
+  assert.equal(job.appServerExited, true);
+});
+
+
+test("completed plugin tasks are archived and resume restores the same thread", () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "archive-list-omits-thread");
+  const env = buildEnv(binDir);
+  const readFakeState = () => JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  const first = run(process.execPath, [SCRIPT, "task", "--json", "first turn"], { cwd: repo, env });
+  assert.equal(first.status, 0, first.stderr);
+  const job = readJobRecord(repo);
+  assert.equal(job.status, "completed");
+  assert.equal(readFakeState().threads.find((thread) => thread.id === job.threadId)?.archived, true);
+  const stored = run(process.execPath, [SCRIPT, "result", job.id, "--json"], { cwd: repo, env });
+  assert.equal(stored.status, 0, stored.stderr);
+  assert.equal(JSON.parse(stored.stdout).job.status, "completed");
+
+  const second = run(process.execPath, [SCRIPT, "task", "--resume-last", "--json", "second turn"], { cwd: repo, env });
+  assert.equal(second.status, 0, second.stderr);
+  const state = readFakeState();
+  assert.equal(state.lastThreadResume.threadId, job.threadId);
+  assert.equal(state.threads.find((thread) => thread.id === job.threadId)?.archived, true);
+  assert.equal(state.lastUnarchivedThread, job.threadId);
 });

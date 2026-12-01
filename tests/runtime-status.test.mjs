@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import {
   initGitRepo,
+  IS_WIN,
   jobDiagnostics,
   makeTempDir,
   readJobRecord,
@@ -528,7 +529,7 @@ test("result for a finished write-capable task returns the raw Codex final respo
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^Handled the requested task\.\nTask prompt accepted\.\n/);
   assert.match(result.stdout, /Codex session ID: thr_[a-z0-9]+/i);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_[a-z0-9]+/i);
+  assert.match(result.stdout, /Restore from the Codex archive, then resume: codex resume thr_[a-z0-9]+/i);
 });
 
 test("status reports shared session runtime when a lazy broker is active", () => {
@@ -596,7 +597,7 @@ test("result on a still-running job exits 3 with the wait hint instead of \"No j
   assert.equal(active.status, 3, active.stderr);
   assert.match(
     active.stdout,
-    new RegExp(`Job ${jobId} is still (queued|running)\\. Re-run: node .*result ${jobId} --wait --timeout-ms 540000`)
+    new RegExp(`Job ${jobId} is still (queued|running)\\. Re-run: node .*result --cwd .* --wait --timeout-ms 540000 -- ${jobId}`)
   );
 
   const done = run(process.execPath, [SCRIPT, "result", jobId, "--wait", "--timeout-ms", "20000"], { cwd: repo, env });
@@ -910,7 +911,7 @@ test("result of a 20 KB answer prints a bounded preview; --wait prints it in ful
 
   const full = run(process.execPath, [SCRIPT, "result", jobId, "--wait"], { cwd: repo, env });
   assert.equal(full.status, 0, full.stderr);
-  assert.equal(full.stdout, `${stored.rendered}\nCodex session ID: ${stored.threadId}\nResume in Codex: codex resume ${stored.threadId}\n`);
+  assert.equal(full.stdout, `${stored.rendered}\nCodex session ID: ${stored.threadId}\nRestore from the Codex archive, then resume: codex resume ${stored.threadId}\n`);
 
   const outputFile = path.join(makeTempDir(), "result.json");
   const refused = run(process.execPath, [SCRIPT, "result", jobId, "--wait", "--output", outputFile], { cwd: repo, env });
@@ -934,14 +935,14 @@ test("result on an active job with a 60 KB prompt: bounded hint with exit 3; --w
   assert.equal(json.status, 3, json.stderr);
   assert.ok(bytes(json.stdout) <= READ_LIMIT, `${bytes(json.stdout)} bytes`);
   const view = JSON.parse(json.stdout);
-  assert.match(view.resumeCommand, /^node ".*codex-companion\.mjs" result task-live --wait --timeout-ms 540000$/);
+  assert.match(view.resumeCommand, /^node .*codex-companion\.mjs.* result --cwd .* --wait --timeout-ms 540000 -- task-live$/);
   assert.deepEqual([view.job.status, view.truncated, view.nextStep], ["running", true, nextStep]);
   assert.equal("request" in view.job, false);
 
   const text = run(process.execPath, [SCRIPT, "result", "task-live"], { cwd: workspace });
   assert.equal(text.status, 3, text.stderr);
   // Only the summary drop happened: the text hint is the 1.4.3 line, nothing appended.
-  assert.match(text.stdout, /^Job task-live is still running\. Re-run: node .*result task-live --wait --timeout-ms 540000\n$/);
+  assert.match(text.stdout, /^Job task-live is still running\. Re-run: node .*result --cwd .* --wait --timeout-ms 540000 -- task-live\n$/);
 
   const outputFile = path.join(makeTempDir(), "active.json");
   const exported = run(process.execPath, [SCRIPT, "result", "task-live", "--output", outputFile], { cwd: workspace });
@@ -957,4 +958,28 @@ test("result on an active job with a 60 KB prompt: bounded hint with exit 3; --w
   const hint = JSON.parse(waited.stdout);
   assert.equal(hint.job.request.prompt, prompt);
   assert.equal("truncated" in hint, false);
+});
+
+test("result timeout identifies the originating workspace and last progress", () => {
+  const caller = seededRepo();
+  const workspace = path.join(makeTempDir(), "target $HOME's repo");
+  fs.mkdirSync(workspace);
+  initGitRepo(workspace);
+  seedLiveTask(workspace, "wait for my result");
+  const result = run(process.execPath, [SCRIPT, "result", "task-live", "--cwd", workspace, "--wait", "--timeout-ms", "100"], { cwd: caller });
+  assert.equal(result.status, 3, result.stderr);
+  assert.match(result.stdout, /--cwd /);
+  assert.match(result.stdout, /Starting Codex Task/);
+  if (!IS_WIN) {
+    const resume = result.stdout.split("\n").find((line) => line.startsWith("Re-run: "));
+    assert.ok(resume);
+    const command = resume.slice("Re-run: ".length).replace("--timeout-ms 540000", "--timeout-ms 100");
+    const retried = run("bash", ["-c", command], { cwd: caller });
+    assert.equal(retried.status, 3, retried.stderr);
+    assert.match(retried.stdout, /Still running: job task-live/);
+  }
+
+  const missing = run(process.execPath, [SCRIPT, "status", "task-live"], { cwd: caller });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /--cwd/);
 });

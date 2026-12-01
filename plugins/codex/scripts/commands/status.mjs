@@ -33,8 +33,8 @@ export async function handleStatus(argv) {
   if (reference) {
     const snapshot = options.wait
       ? await waitForSingleJobSnapshot(cwd, reference, {
-          timeoutMs: options["timeout-ms"],
-          pollIntervalMs: options["poll-interval-ms"]
+          timeoutMs: parseTimeoutOption(options["timeout-ms"], "--timeout-ms"),
+          pollIntervalMs: parseTimeoutOption(options["poll-interval-ms"], "--poll-interval-ms")
         })
       : buildSingleJobSnapshot(cwd, reference);
     if (snapshot.waitTimedOut) {
@@ -80,14 +80,11 @@ export async function handleResult(argv) {
     if (!reference) {
       throw new Error("`result --wait` requires a job id.");
     }
-    const jobId = await waitForTerminalJobOrHint(cwd, reference, {
+    const snapshot = await waitForTerminalJobOrHint(cwd, reference, {
       timeoutMs: parseTimeoutOption(options["timeout-ms"], "--timeout-ms"),
       json: options.json
     });
-    if (jobId) {
-      // Row 5: the full record, exactly as 1.4.3 printed it.
-      outputJobResult(cwd, jobId, options.json);
-    }
+    if (snapshot) outputJobResult(cwd, snapshot, options.json);
     return;
   }
 

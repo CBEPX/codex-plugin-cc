@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.5.1 — 2026-12-01
+
+### Added
+
+- The plugin archives persistent Codex threads it owns after the app-server confirms completion. `status <id>` reports the archive state, and `task --resume-last` restores the latest archived task thread.
+
+### Fixed
+
+- A model alias selects the matching configured model. Setup reports the effective provider and whether it lists the selected model (#14, #15).
+- `task --await` reports the job failure and any captured output. `result --wait` keeps waiting until completion or its deadline. Use `--cwd` to retrieve a job from its original workspace (#15, #16).
+- The broker releases thread subscriptions after the last client leaves. Turn deadlines include the start request.
+- Transfer uses the matching native import result if the Claude transcript grows during import.
+- Branch review pins the compared commits. Working-tree review preserves Git status columns and non-ASCII paths.
+
+### Compatibility
+
+- `result` exits 1 for failed or cancelled jobs. It exits 0 for completed jobs and 3 while a job is still active.
+
 ## 1.5.0 — 2026-12-01
 
 ### Added

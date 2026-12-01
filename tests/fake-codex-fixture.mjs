@@ -107,7 +107,7 @@ function buildConfigReadResult() {
       };
     default:
       return {
-        config: { model_provider: "openai" },
+        config: { model_provider: "openai", model: process.env.FAKE_CODEX_DEFAULT_MODEL || null },
         origins: {}
       };
   }
@@ -356,6 +356,7 @@ rl.on("line", (line) => {
   try {
     switch (message.method) {
       case "initialize":
+        if (BEHAVIOR === "initialize-stalls") break;
         state.capabilities = message.params.capabilities || null;
         saveState(state);
         send({ id: message.id, result: { userAgent: "fake-codex-app-server" } });
@@ -373,6 +374,16 @@ rl.on("line", (line) => {
           throw new Error("config/read failed for cwd");
         }
         send({ id: message.id, result: buildConfigReadResult() });
+        break;
+
+      case "model/list":
+        if (BEHAVIOR === "model-list-fails") {
+          throw new Error("model/list unavailable");
+        }
+        send({ id: message.id, result: { data: [
+          { model: "gpt-5.4", isDefault: true, hidden: false },
+          { model: "gpt-6-sol", isDefault: false, hidden: false }
+        ], nextCursor: null } });
         break;
 
       case "thread/start": {
@@ -400,7 +411,11 @@ rl.on("line", (line) => {
       }
 
       case "thread/list": {
-        let threads = state.threads.slice();
+        if (BEHAVIOR === "archive-list-omits-thread" && message.params.archived) {
+          send({ id: message.id, result: { data: [], nextCursor: null } });
+          break;
+        }
+        let threads = state.threads.filter((thread) => Boolean(thread.archived) === Boolean(message.params.archived));
         if (message.params.cwd) {
           threads = threads.filter((thread) => thread.cwd === message.params.cwd);
         }
@@ -412,11 +427,37 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "thread/unsubscribe": {
+        state.unsubscribedThreads ??= [];
+        state.unsubscribedThreads.push(message.params.threadId);
+        saveState(state);
+        send({ id: message.id, result: { status: "unsubscribed" } });
+        break;
+      }
+
+      case "thread/archive": {
+        const thread = ensureThread(state, message.params.threadId);
+        thread.archived = true;
+        saveState(state);
+        send({ id: message.id, result: {} });
+        break;
+      }
+
+      case "thread/unarchive": {
+        const thread = ensureThread(state, message.params.threadId);
+        thread.archived = false;
+        state.lastUnarchivedThread = thread.id;
+        saveState(state);
+        send({ id: message.id, result: { thread: buildThread(thread) } });
+        break;
+      }
+
       case "thread/resume": {
         if (requiresExperimental("persistExtendedHistory", message, state) || requiresExperimental("persistFullHistory", message, state)) {
           throw new Error("thread/resume.persistFullHistory requires experimentalApi capability");
         }
         const thread = ensureThread(state, message.params.threadId);
+        if (thread.archived) throw new Error("Cannot resume an archived thread");
         thread.updatedAt = now();
         state.lastThreadResume = { ...message.params };
         saveState(state);
@@ -471,6 +512,14 @@ rl.on("line", (line) => {
           ledger.records.push(record);
           saveState(state);
           saveImportLedger(ledger);
+        }
+        if (BEHAVIOR === "external-import-transcript-grows") {
+          fs.appendFileSync(sourcePath, JSON.stringify({ type: "assistant", message: { content: "Later." } }) + "\\n");
+          const result = { itemType: "SESSIONS", successes: [{ source: sourcePath, target: thread.id }], failures: [] };
+          send({ method: "externalAgentConfig/import/completed", params: { importId: "other", itemTypeResults: [] } });
+          send({ method: "externalAgentConfig/import/completed", params: { importId: "this-import", itemTypeResults: [result] } });
+          send({ id: message.id, result: { importId: "this-import" } });
+          break;
         }
         send({ id: message.id, result: {} });
         send({ method: "externalAgentConfig/import/completed", params: {} });
@@ -532,6 +581,7 @@ rl.on("line", (line) => {
       }
 
 	      case "turn/start": {
+	        if (BEHAVIOR === "turn-start-silent") break;
 	        if (BEHAVIOR === "turn-start-fails") {
 	          throw new Error("turn/start failed after thread resolution");
 	        }
@@ -582,6 +632,18 @@ rl.on("line", (line) => {
             ]);
           }
           // error-notification: no turn/completed ever arrives.
+          break;
+        }
+        if (BEHAVIOR === "async-after-final") {
+          emitTurnCompleted(thread.id, turnId, [
+            { completed: { type: "agentMessage", id: "final", text: payload, phase: "final_answer" } },
+            { completed: { type: "agentMessage", id: "async", text: "Async question", phase: "final_answer", delivery: "async" } }
+          ]);
+          break;
+        }
+        if (BEHAVIOR === "provider-error-after-progress") {
+          send({ method: "item/completed", params: { threadId: thread.id, turnId, item: { type: "agentMessage", id: "progress", text: "Working on it", phase: "commentary" } } });
+          send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "failed", { message: "unknown model gpt-6.2-astra" }) } });
           break;
         }
         if (BEHAVIOR === "file-change-no-changes") {
@@ -788,7 +850,17 @@ rl.on("line", (line) => {
 	          setTimeout(() => process.exit(0), 10);
 	          break;
 	        }
-	        interruptsSeen += 1;
+	        if (BEHAVIOR === "complete-on-interrupt") {
+          const pending = interruptibleTurns.get(message.params.turnId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            interruptibleTurns.delete(message.params.turnId);
+            emitTurnCompleted(pending.threadId, message.params.turnId, []);
+          }
+          send({ id: message.id, result: {} });
+          break;
+        }
+        interruptsSeen += 1;
 	        const pending = IGNORE_INTERRUPT || interruptsSeen <= IGNORE_FIRST_INTERRUPTS ? null : interruptibleTurns.get(message.params.turnId);
 	        if (pending) {
 	          clearTimeout(pending.timer);

@@ -1,6 +1,6 @@
 ---
 description: Check whether the local Codex CLI is ready and optionally toggle the stop-time review gate
-argument-hint: '[--enable-review-gate|--disable-review-gate] [--review-gate-model <model|inherit>] [--review-gate-effort <effort|inherit>]'
+argument-hint: '[--model <id-or-alias>] [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|inherit>] [--review-gate-effort <effort|inherit>]'
 allowed-tools: Bash(node:*), Bash(npm:*), AskUserQuestion
 ---
 
@@ -38,6 +38,7 @@ If Codex is already installed or npm is unavailable:
 - Do not ask about installation.
 
 Output rules:
-- Present the final setup output to the user.
+- Present the final setup output to the user. Include the provider and model status.
+- Report `unknown` when the catalog cannot confirm the selected model.
 - If installation was skipped, present the original setup output.
 - If Codex is installed but not authenticated, preserve the guidance to run `!codex login`.

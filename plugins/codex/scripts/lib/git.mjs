@@ -12,11 +12,15 @@ export const MAX_UNTRACKED_TOTAL_BYTES = 262144;
 
 // Git is directly executable on Windows. Repository-derived arguments must never pass through a shell.
 function git(cwd, args, options = {}) {
-  return runCommand("git", args, { cwd, ...options, shell: false });
+  return runCommand("git", ["-c", "core.quotePath=false", ...args], { cwd, ...options, shell: false });
 }
 
 function gitChecked(cwd, args, options = {}) {
-  return runCommandChecked("git", args, { cwd, ...options, shell: false });
+  return runCommandChecked("git", ["-c", "core.quotePath=false", ...args], { cwd, ...options, shell: false });
+}
+
+function listFilesZ(cwd, args) {
+  return gitChecked(cwd, [...args, "-z"]).stdout.split("\0").filter(Boolean);
 }
 
 function listUniqueFiles(...groups) {
@@ -68,12 +72,17 @@ function measureCombinedGitOutputBytes(cwd, argSets, maxBytes) {
   return totalBytes;
 }
 
-function buildBranchComparison(cwd, baseRef) {
-  const mergeBase = gitChecked(cwd, ["merge-base", "HEAD", baseRef]).stdout.trim();
+function buildBranchComparison(cwd, baseRef, currentBranch) {
+  const headRef = currentBranch === "HEAD" ? "HEAD" : `refs/heads/${currentBranch}`;
+  const resolveCommit = (ref) => gitChecked(cwd, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).stdout.trim();
+  const headCommit = resolveCommit(headRef);
+  const baseCommit = resolveCommit(baseRef);
+  const mergeBase = gitChecked(cwd, ["merge-base", headCommit, baseCommit]).stdout.trim();
   return {
+    headCommit,
     mergeBase,
-    commitRange: `${mergeBase}..HEAD`,
-    reviewRange: `${baseRef}...HEAD`
+    commitRange: `${mergeBase}..${headCommit}`,
+    reviewRange: `${baseCommit}...${headCommit}`
   };
 }
 
@@ -128,9 +137,9 @@ export function getCurrentBranch(cwd) {
 }
 
 export function getWorkingTreeState(cwd) {
-  const staged = gitChecked(cwd, ["diff", "--cached", "--name-only"]).stdout.trim().split("\n").filter(Boolean);
-  const unstaged = gitChecked(cwd, ["diff", "--name-only"]).stdout.trim().split("\n").filter(Boolean);
-  const untracked = gitChecked(cwd, ["ls-files", "--others", "--exclude-standard"]).stdout.trim().split("\n").filter(Boolean);
+  const staged = listFilesZ(cwd, ["diff", "--cached", "--name-only"]);
+  const unstaged = listFilesZ(cwd, ["diff", "--name-only"]);
+  const untracked = listFilesZ(cwd, ["ls-files", "--others", "--exclude-standard"]);
 
   return {
     staged,
@@ -212,8 +221,9 @@ export function resolveReviewTarget(cwd, options = {}) {
   };
 }
 
-function formatSection(title, body) {
-  return [`## ${title}`, "", body.trim() ? body.trim() : "(none)", ""].join("\n");
+function formatSection(title, body, preserveIndent = false) {
+  const text = preserveIndent ? body.trimEnd() : body.trim();
+  return [`## ${title}`, "", text || "(none)", ""].join("\n");
 }
 
 function formatUntrackedFile(cwd, relativePath) {
@@ -289,7 +299,7 @@ function readGitOutputWithin(cwd, args, maxBytes) {
 
 function collectWorkingTreeContext(cwd, state, options = {}) {
   const maxDiffBytes = options.maxInlineDiffBytes ?? DEFAULT_INLINE_DIFF_MAX_BYTES;
-  const status = gitChecked(cwd, ["status", "--short", "--untracked-files=all"]).stdout.trim();
+  const status = gitChecked(cwd, ["status", "--short", "--untracked-files=all"]).stdout.trimEnd();
   const changedFiles = listUniqueFiles(state.staged, state.unstaged, state.untracked);
 
   let stagedDiff = null;
@@ -307,7 +317,7 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
   if (inlined) {
     const untrackedBody = formatUntrackedBody(cwd, state.untracked);
     parts = [
-      formatSection("Git Status", status),
+      formatSection("Git Status", status, true),
       formatSection("Staged Diff", stagedDiff),
       formatSection("Unstaged Diff", unstagedDiff),
       formatSection("Untracked Files", untrackedBody)
@@ -317,7 +327,7 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
     const unstagedStat = gitChecked(cwd, ["diff", "--shortstat"]).stdout.trim();
     const untrackedBody = formatUntrackedBody(cwd, state.untracked);
     parts = [
-      formatSection("Git Status", status),
+      formatSection("Git Status", status, true),
       formatSection("Staged Diff Stat", stagedStat),
       formatSection("Unstaged Diff Stat", unstagedStat),
       formatSection("Changed Files", changedFiles.join("\n")),
@@ -336,9 +346,8 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
 
 function collectBranchContext(cwd, baseRef, options = {}) {
   const maxDiffBytes = options.maxInlineDiffBytes ?? DEFAULT_INLINE_DIFF_MAX_BYTES;
-  const comparison = options.comparison ?? buildBranchComparison(cwd, baseRef);
-  const currentBranch = getCurrentBranch(cwd);
-  const changedFiles = gitChecked(cwd, ["diff", "--name-only", comparison.commitRange]).stdout.trim().split("\n").filter(Boolean);
+  const { comparison, currentBranch } = options;
+  const changedFiles = listFilesZ(cwd, ["diff", "--name-only", comparison.commitRange]);
   const logOutput = gitChecked(cwd, ["log", "--oneline", "--decorate", comparison.commitRange]).stdout.trim();
   const diffStat = gitChecked(cwd, ["diff", "--stat", comparison.commitRange]).stdout.trim();
   const branchDiff =
@@ -367,11 +376,14 @@ function collectBranchContext(cwd, baseRef, options = {}) {
 }
 
 export function buildAdversarialCollectionGuidance(options = {}) {
+  const pinned = options.comparison
+    ? ` Use the pinned range ${options.comparison.commitRange} and read surrounding files with \`git show ${options.comparison.headCommit}:<path>\`.`
+    : "";
   if (options.includeDiff !== false) {
-    return "Use the repository context below as primary evidence.";
+    return `Use the repository context below as primary evidence.${pinned}`;
   }
 
-  return "The repository context below is a lightweight summary. Inspect the target diff yourself with read-only git commands before finalizing findings.";
+  return `The repository context below is a lightweight summary. Inspect the target diff yourself with read-only git commands before finalizing findings.${pinned}`;
 }
 
 export function collectReviewContext(cwd, target, options = {}) {
@@ -399,15 +411,15 @@ export function collectReviewContext(cwd, target, options = {}) {
         diffBytes <= maxInlineDiffBytes);
     details = collectWorkingTreeContext(repoRoot, state, { includeDiff, maxInlineDiffBytes });
   } else {
-    const comparison = buildBranchComparison(repoRoot, target.baseRef);
-    const fileCount = gitChecked(repoRoot, ["diff", "--name-only", comparison.commitRange]).stdout.trim().split("\n").filter(Boolean).length;
+    const comparison = buildBranchComparison(repoRoot, target.baseRef, currentBranch);
+    const fileCount = listFilesZ(repoRoot, ["diff", "--name-only", comparison.commitRange]).length;
     diffBytes = measureGitOutputBytes(
       repoRoot,
       ["diff", "--binary", "--no-ext-diff", "--submodule=diff", comparison.commitRange],
       maxInlineDiffBytes
     );
     includeDiff = options.includeDiff ?? (fileCount <= maxInlineFiles && diffBytes <= maxInlineDiffBytes);
-    details = collectBranchContext(repoRoot, target.baseRef, { includeDiff, comparison, maxInlineDiffBytes });
+    details = collectBranchContext(repoRoot, target.baseRef, { includeDiff, comparison, currentBranch, maxInlineDiffBytes });
   }
 
   const { inlined, ...collected } = details;
@@ -419,7 +431,7 @@ export function collectReviewContext(cwd, target, options = {}) {
     fileCount: collected.changedFiles.length,
     diffBytes,
     inputMode: inlined ? "inline-diff" : "self-collect",
-    collectionGuidance: buildAdversarialCollectionGuidance({ includeDiff: inlined }),
+    collectionGuidance: buildAdversarialCollectionGuidance({ includeDiff: inlined, comparison: "comparison" in collected ? collected.comparison : undefined }),
     ...collected
   };
 }

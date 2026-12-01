@@ -45,7 +45,7 @@ Then run:
 /codex:setup
 ```
 
-`/codex:setup` will tell you whether Codex is ready. If Codex is missing and npm is available, it can offer to install Codex for you.
+`/codex:setup` reports the CLI, effective provider, and model status. Use `--model <id-or-alias>` to check a specific target. A catalog match does not test a model turn. If Codex is missing and npm is available, it can offer to install Codex for you.
 
 If you prefer to install Codex yourself, use:
 
@@ -104,7 +104,7 @@ Use [`/codex:status`](#codexstatus), [`/codex:result`](#codexresult), or [`/code
 With `--json`, the launch includes `jobId`, `status`, `title`, `summary` and `logFile`. It also includes `notice` when focus text selects the adversarial reviewer.
 
 The built-in review's `--json` result includes `result: null`, the prose in `rawOutput`, and an explanation in `parseError`.
-Review jobs record `focusText` and persist a named thread. Open it with `codex resume <session-id>`. The rescue command selects task threads.
+Review jobs record `focusText` and persist a named thread. Restore it from the Codex archive before opening it with `codex resume <session-id>`. The rescue command selects task threads.
 
 ### `/codex:adversarial-review`
 
@@ -172,11 +172,11 @@ Ask Codex to redesign the database connection to be more resilient.
 
 - if you do not pass `--model` or `--effort`, Codex chooses its own defaults.
 - `--effort` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`. Which of those a given model supports comes from the local Codex model catalogue: when `--model` names a catalogued model, the plugin rejects an effort that model does not list, and otherwise leaves the check to Codex — run `codex debug models` to see the reasoning levels each model advertises.
-- model aliases resolve against the local Codex model catalogue (`$CODEX_HOME/models_cache.json`, else `codex debug models --bundled`): an alias picks the listed model whose slug ends in `-<alias>`, lowest priority number first, newest family on ties; today `sol` -> `gpt-6-sol`, `astra` -> `gpt-6-astra`, `luna` -> `gpt-6-luna`, `terra` -> `gpt-5.6-terra`, `spark` -> `gpt-5.3-codex-spark`, `mini` -> `gpt-5.4-mini`; run `codex debug models` to see yours. An exact model slug passes through unchanged, and when the model is in the catalogue `--effort` is checked against the reasoning levels it lists
+- model aliases resolve against the local Codex model catalogue (`$CODEX_HOME/models_cache.json`, else `codex debug models --bundled`): an alias picks the listed model whose slug ends in `-<alias>`, lowest priority number first, newest family on ties; an alias that matches the configured default model selects that model. If the catalog is unavailable, the fallback includes `spark` -> `gpt-5.3-codex-spark`. Run `/codex:setup --model sol` to see the resolved model and whether the provider lists it. An exact model slug passes through unchanged, and when the model is in the catalogue `--effort` is checked against the reasoning levels it lists
 - `--config key=value` (repeatable, also on `/codex:review` and `/codex:adversarial-review`) forwards a `config.toml` override to the Codex thread, e.g. `--config model_provider=ollama`. On `--resume-last` the plugin opens a fresh app-server session (cold resume) so `--config` overrides, sandbox and approval policy take effect; model and effort for the resumed turn are sent on the turn, never on the resume request. In a `--background`/`--await` job record the config **keys** are recorded and the **values** are never stored (they read back as `[redacted]` in `status`/`result`): the real values live only in the job's private 0600 `jobs/<id>.request.json`, which the worker consumes and deletes.
 - follow-up rescue requests can continue the latest Codex task in the repo
-- under the hood, `/codex:rescue` and the `codex-rescue` agent are each a single `scripts/codex-companion.mjs task --await --prompt-stdin <flags>` call: `--await [--await-timeout-ms <ms>]` launches the same tracked background job as `--background`, then waits for it (default 540000 ms), and `--prompt-stdin` reads the prompt as stdin verbatim (so it cannot be combined with `--args-stdin`, `--prompt-file`, or prompt text on the command line). Exit code is 0 when the job completed, 1 when it failed or was cancelled, and 3 when the wait times out while the job is still queued or running — exit 3 prints a `Re-run: node "<abs>" result <id> --wait --timeout-ms 540000` hint, which is the only follow-up call the rescue flow makes. With `--args-stdin` (and a single-string `$ARGUMENTS`), a backslash escapes only a following quote, backslash or whitespace and stays literal before anything else, so `C:\Users\me` survives but `\\server\share` becomes `\server\share`; use `--prompt-stdin` for byte-exact text.
-- `result <id> [--wait [--timeout-ms <ms>]]` answers a different question, so it has its own contract: `result` exits 0 for any terminal record (completed, failed or cancelled) and 3 while the job is still active. Its exit code means "a result was retrieved", not "the job succeeded" — unlike `task --await` it never returns 1 for a failed job, so read the rendered record for the outcome. A plain `result <id>` on a still-running job prints the same `--wait` hint and exits 3 instead of failing (fixes upstream #498/#524, which reported "No job found" for a running job). `--json` on either returns `{ job, storedJob }` (or, on a timeout, the `status --json` snapshot plus a `resumeCommand` field).
+- under the hood, `/codex:rescue` and the `codex-rescue` agent are each a single `scripts/codex-companion.mjs task --await --prompt-stdin <flags>` call: `--await [--await-timeout-ms <ms>]` launches the same tracked background job as `--background`, then waits for it (default 540000 ms), and `--prompt-stdin` reads the prompt as stdin verbatim (so it cannot be combined with `--args-stdin`, `--prompt-file`, or prompt text on the command line). Exit code is 0 when the job completed, 1 when it failed or was cancelled, and 3 when the wait times out while the job is still queued or running — exit 3 prints the last available progress and a `Re-run:` command with the original workspace. With `--args-stdin` (and a single-string `$ARGUMENTS`), a backslash escapes only a following quote, backslash or whitespace and stays literal before anything else, so `C:\Users\me` survives but `\\server\share` becomes `\server\share`; use `--prompt-stdin` for byte-exact text.
+- `result <id> [--wait [--timeout-ms <ms>]]` exits 0 for a completed job, 1 for a failed or cancelled job, and 3 while the job remains active. `--json` returns `{ job, storedJob }` for a terminal job. On timeout it returns the active job snapshot and `resumeCommand`. Use `--cwd <workspace>` to read a job from its original workspace.
 - The detached worker outlives the companion only when the companion returns on its own (exit 3); a host process-tree kill — e.g. Claude Code's Bash timeout — also kills the worker, so keep `--await-timeout-ms` below the host limit (default 540000 < 600000).
 - A background worker appends stdout and stderr to the job log. If it cannot read the request, the job ends as `failed` with `worker could not start: <reason>`.
 - `--turn-timeout-ms <ms>` (or `CODEX_TURN_TIMEOUT_MS`, also on `/codex:review` and `/codex:adversarial-review`) bounds a single Codex turn: on expiry it interrupts the turn and returns a structured failed result ("turn timed out after `<ms>` ms") instead of hanging. Default is `0` (unbounded). The budget travels with a `--background`/`--await` job, so a detached worker enforces it too. The interrupt is not trusted on its own: the run waits up to 10 s for the turn's terminal notification, and if none arrives the failure says so ("interrupt not acknowledged — the turn may still be running in the shared runtime, check status or cancel"), because a shared broker runtime can keep executing a turn nobody is listening to any more. A run that owns its own app-server (a cold `--resume-last`) closes it in that case, which does stop the turn (stdin EOF, then `SIGTERM`, then `SIGKILL`, so the close is bounded too). Partial output on a timed-out turn is best-effort: only whole items Codex had already completed are kept, so a turn interrupted mid-message reports less text than Codex had produced.
@@ -236,7 +236,7 @@ Use `--output <new-path>` to export the complete status payload. The command ref
 ### `/codex:result`
 
 Shows the final stored Codex output for a finished job.
-When available, it also includes the Codex session ID so you can reopen that run directly in Codex with `codex resume <session-id>`.
+When available, it includes the Codex session ID. For an archived thread, restore it in Codex before running `codex resume <session-id>`.
 
 Examples:
 
@@ -248,7 +248,7 @@ Examples:
 /codex:result task-abc123 --output ./result-task-abc123.json
 ```
 
-On a job that already has a terminal record (completed, failed, or cancelled), `/codex:result` exits 0 and shows it — the exit code reports that a result was retrieved, not whether the job succeeded. On a job that is still queued or running, a plain `/codex:result <id>` prints a `Re-run: … result <id> --wait` hint and exits 3 instead of failing; add `--wait [--timeout-ms <ms>]` (default 540000 ms) to block until the job reaches a terminal status instead of returning immediately. `--json` returns `{ job, storedJob }` (or, on a `--wait` timeout, the `status --json` snapshot plus a `resumeCommand` field).
+`/codex:result` prints the terminal result and preserves any failure reason. Pass `--wait` to wait for a terminal job or the deadline (default 540000 ms). Use `--cwd <workspace>` with `status` or `result` if the job started in another workspace.
 
 A plain `result <id>` caps text and JSON output at 8192 bytes. If shortened, it shows a preview and a path to the full output.
 Use `result <id> --wait` for the full text or `--output <new-path>` to export the full JSON. Choose one option.
@@ -357,7 +357,9 @@ Check out the Codex docs for more [configuration options](https://developers.ope
 
 ### Moving The Work Over To Codex
 
-Delegated tasks and any [stop gate](#enabling-review-gate) run can also be directly resumed inside Codex by running `codex resume` either with the specific session ID you received from running `/codex:result` or `/codex:status` or by selecting it from the list.
+The plugin archives persistent Codex threads it creates after the app-server confirms the turn has ended. The job result stays available under the usual job retention limit. `status <id>` reports the archive state separately from the job outcome. Temporary failures can be retried on later task or review runs.
+
+`task --resume-last` restores the latest archived task thread automatically. To open a task or review directly in Codex, restore the thread from the archive and run `codex resume <session-id>` using the ID from `/codex:result` or `/codex:status`. Threads created by `/codex:transfer` remain available in Codex.
 
 This way you can review the Codex work or continue the work there.
 

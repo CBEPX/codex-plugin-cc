@@ -8,8 +8,8 @@ export const CATALOG_ENV = "CODEX_COMPANION_MODEL_CATALOG";
 // Used only when no catalogue is readable (no models_cache.json and no codex binary).
 export const FALLBACK_ALIASES = new Map([
   ["spark", "gpt-5.3-codex-spark"],
-  ["astra", "gpt-6-astra"],
-  ["sol", "gpt-6-sol"],
+  ["astra", "gpt-6.2-astra"],
+  ["sol", "gpt-6.2-sol"],
   ["luna", "gpt-6-luna"],
   ["terra", "gpt-5.6-terra"],
   ["mini", "gpt-5.4-mini"]
@@ -20,7 +20,7 @@ let cached = null;
 function normalizeEntries(raw) {
   const models = Array.isArray(raw?.models) ? raw.models : Array.isArray(raw) ? raw : [];
   return models
-    .filter((m) => m && typeof m.slug === "string")
+    .filter((m) => m && typeof m.slug === "string" && m.slug.trim())
     .map((m) => ({
       slug: m.slug,
       visibility: m.visibility ?? "list",
@@ -53,21 +53,24 @@ export function loadModelCatalog({ env = process.env, runCommandImpl = runComman
   return entries;
 }
 
-function familyNumber(slug) {
-  const match = /^gpt-(\d+(?:\.\d+)?)/.exec(slug);
-  return match ? Number(match[1]) : -1;
+function compareFamilyVersions(left, right) {
+  const version = /^gpt-(\d+)(?:\.(\d+))?-/;
+  const a = version.exec(left);
+  const b = version.exec(right);
+  return Number(b?.[1] ?? -1) - Number(a?.[1] ?? -1) ||
+    Number(b?.[2] ?? 0) - Number(a?.[2] ?? 0);
 }
 
-export function resolveModelAlias(alias, catalog) {
+export function resolveModelAlias(alias, catalog, preferredModel = null) {
   const wanted = String(alias ?? "").trim();
   if (!wanted) return null;
-  if (catalog.some((m) => m.slug === wanted)) return wanted;
+  if (catalog.some((m) => m.slug === wanted) || !/^[a-z0-9]+$/i.test(wanted)) return wanted;
   const lower = wanted.toLowerCase();
+  if (preferredModel?.endsWith(`-${lower}`)) return preferredModel;
   const candidates = catalog
     .filter((m) => m.visibility === "list" && (m.slug === lower || m.slug.endsWith(`-${lower}`)))
-    .sort((a, b) => a.priority - b.priority || familyNumber(b.slug) - familyNumber(a.slug));
-  if (candidates.length > 0) return candidates[0].slug;
-  return FALLBACK_ALIASES.get(lower) ?? wanted;
+    .sort((a, b) => a.priority - b.priority || compareFamilyVersions(a.slug, b.slug));
+  return candidates[0]?.slug ?? (catalog.length ? wanted : FALLBACK_ALIASES.get(lower) ?? wanted);
 }
 
 export function supportedEfforts(slug, catalog) {

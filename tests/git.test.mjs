@@ -351,3 +351,35 @@ test("collectReviewContext falls back to self-collect when the inline diff read 
     assert.match(context.content, /## Changed Files/, mode);
   }
 });
+
+
+test("working-tree context preserves unicode file names and the empty index column", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "old");
+  assert.equal(run("git", ["add", "app.js"], { cwd }).status, 0);
+  assert.equal(run("git", ["commit", "-m", "init"], { cwd }).status, 0);
+  fs.writeFileSync(path.join(cwd, "app.js"), "new");
+  fs.writeFileSync(path.join(cwd, "caf\u00e9.js"), "export const cafe = 1;");
+  const context = collectReviewContext(cwd, { mode: "working-tree" }, { includeDiff: true });
+  assert.match(context.content, /^ M app\.js$/m);
+  assert.ok(context.changedFiles.includes("caf\u00e9.js"));
+  assert.match(context.content, /export const cafe = 1;/);
+});
+
+test("branch context pins revisions and tells the reviewer how to read the pinned files", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "old");
+  assert.equal(run("git", ["add", "app.js"], { cwd }).status, 0);
+  assert.equal(run("git", ["commit", "-m", "init"], { cwd }).status, 0);
+  const base = run("git", ["rev-parse", "HEAD"], { cwd }).stdout.trim();
+  assert.equal(run("git", ["checkout", "-b", "feature/test"], { cwd }).status, 0);
+  fs.writeFileSync(path.join(cwd, "app.js"), "new");
+  assert.equal(run("git", ["commit", "-am", "change"], { cwd }).status, 0);
+  const head = run("git", ["rev-parse", "HEAD"], { cwd }).stdout.trim();
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { base }), { includeDiff: false });
+  assert.equal(context.comparison.commitRange, `${base}..${head}`);
+  assert.equal(context.comparison.reviewRange, `${base}...${head}`);
+  assert.ok(context.collectionGuidance.includes(`git show ${head}:<path>`));
+});

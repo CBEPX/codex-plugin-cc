@@ -99,7 +99,7 @@ function formatJobLine(job) {
 
 function escapeMarkdownCell(value) {
   return String(value ?? "")
-    .replace(/\|/g, "\\|")
+    .replace(/(\\*)\|/g, "$1$1\\|")
     .replace(/\r?\n/g, " ")
     .trim();
 }
@@ -150,9 +150,13 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.threadId) {
     lines.push(`  Codex session ID: ${job.threadId}`);
   }
+  if (job.archiveState) {
+    lines.push(`  Codex archive: ${job.archiveState}`);
+  }
   const resumeCommand = formatCodexResumeCommand(job);
   if (resumeCommand) {
-    lines.push(`  Resume in Codex: ${resumeCommand}`);
+    const hint = job.archiveState === "archived" ? "Restore from the Codex archive, then resume" : "Resume in Codex";
+    lines.push(`  ${hint}: ${resumeCommand}`);
   }
   if (job.logFile && options.showLog) {
     lines.push(`  Log: ${job.logFile}`);
@@ -197,6 +201,9 @@ export function renderSetupReport(report) {
     `- npm: ${report.npm.detail}`,
     `- codex: ${report.codex.detail}`,
     `- auth: ${report.auth.detail}`,
+    `- provider: ${report.provider ?? "unknown"}`,
+    `- model: ${report.modelCheck?.model ?? "unknown"} (${report.modelCheck?.status ?? "unknown"})`,
+    ...Object.entries(report.aliasChecks ?? {}).map(([alias, check]) => `- ${alias}: ${check.model ?? "unknown"} (${check.status})`),
     `- session runtime: ${report.sessionRuntime.label}`,
     `- review gate: ${report.reviewGateEnabled ? "enabled" : "disabled"}`,
     `- review gate model/effort: ${report.reviewGateModel ?? "inherit"} / ${report.reviewGateEffort ?? "inherit"}`,
@@ -325,8 +332,17 @@ export function renderNativeReviewResult(result, meta) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+export function renderIncompleteResult(status, reason, partial = "") {
+  const title = status === "cancelled" ? "Codex job cancelled" : "Codex job failed";
+  const detail = reason ? `: ${reason}` : ".";
+  return `${title}${detail}${partial ? `\n\nPartial output:\n\n${partial.trimEnd()}` : ""}\n`;
+}
+
 export function renderTaskResult(parsedResult) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
+  if (parsedResult?.failureMessage) {
+    return renderIncompleteResult("failed", parsedResult.failureMessage, rawOutput);
+  }
   if (rawOutput) {
     return rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
   }
@@ -403,12 +419,23 @@ export function renderJobStatusReport(job) {
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
   const resumeCommand = threadId ? `codex resume ${threadId}` : null;
+  const resumeHint = (storedJob?.archiveState ?? job.archiveState) === "archived"
+    ? "Restore from the Codex archive, then resume"
+    : "Resume in Codex";
+  if (job.status === "failed" || job.status === "cancelled") {
+    const reason = storedJob?.errorMessage ?? job.errorMessage;
+    const raw = storedJob?.result?.rawOutput ?? storedJob?.result?.codex?.stdout;
+    const partial = typeof raw === "string" ? raw : "";
+    const legacy = !reason && !partial && typeof storedJob?.rendered === "string" ? storedJob.rendered : "";
+    const output = renderIncompleteResult(job.status, reason, partial || legacy);
+    return threadId ? `${output}\nCodex session ID: ${threadId}\n${resumeHint}: ${resumeCommand}\n` : output;
+  }
   if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {
     const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
     if (!threadId) {
       return output;
     }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return `${output}\nCodex session ID: ${threadId}\n${resumeHint}: ${resumeCommand}\n`;
   }
 
   const rawOutput =
@@ -420,7 +447,7 @@ export function renderStoredJobResult(job, storedJob) {
     if (!threadId) {
       return output;
     }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return `${output}\nCodex session ID: ${threadId}\n${resumeHint}: ${resumeCommand}\n`;
   }
 
   if (storedJob?.rendered) {
@@ -428,7 +455,7 @@ export function renderStoredJobResult(job, storedJob) {
     if (!threadId) {
       return output;
     }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return `${output}\nCodex session ID: ${threadId}\n${resumeHint}: ${resumeCommand}\n`;
   }
 
   const lines = [
@@ -440,7 +467,7 @@ export function renderStoredJobResult(job, storedJob) {
 
   if (threadId) {
     lines.push(`Codex session ID: ${threadId}`);
-    lines.push(`Resume in Codex: ${resumeCommand}`);
+    lines.push(`${resumeHint}: ${resumeCommand}`);
   }
 
   if (job.summary) {
@@ -485,7 +512,7 @@ export function shorten(text, limit) {
   if (normalized.length <= limit) {
     return normalized;
   }
-  return `${normalized.slice(0, limit - 3)}...`;
+  return `${normalized.slice(0, Math.max(0, limit - 3)).replace(/[\uD800-\uDBFF]$/, "")}...`;
 }
 
 export function looksLikeVerificationCommand(command) {

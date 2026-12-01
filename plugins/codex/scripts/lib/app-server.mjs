@@ -61,6 +61,7 @@ export class AppServerClientBase {
     this.options = options;
     this.pending = new Map();
     this.nextId = 1;
+    this.acceptedRequest = false;
     this.stderr = "";
     this.closed = false;
     this.exitError = null;
@@ -74,6 +75,30 @@ export class AppServerClientBase {
     });
   }
 
+  async initializeProtocol() {
+    const response = this.request("initialize", {
+      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+    });
+    const timeoutMs = this.options.initializeTimeoutMs;
+    if (timeoutMs) {
+      let timer;
+      try {
+        await Promise.race([
+          response,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("Codex app-server initialize timed out.")), timeoutMs);
+          })
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    } else {
+      await response;
+    }
+    this.notify("initialized", {});
+  }
+
   setNotificationHandler(handler) {
     this.notificationHandler = handler;
   }
@@ -82,20 +107,33 @@ export class AppServerClientBase {
    * @template {AppServerMethod} M
    * @param {M} method
    * @param {import("./app-server-protocol").AppServerRequestParams<M>} params
+   * @param {{ timeoutMs?: number }} [options]
    * @returns {Promise<import("./app-server-protocol").AppServerResponse<M>>}
    */
-  request(method, params) {
-    if (this.closed) {
+  request(method, params, options = {}) {
+    if (this.closed || this.exitResolved) {
       throw new Error("codex app-server client is closed.");
     }
 
     const id = this.nextId;
     this.nextId += 1;
 
+    let timer;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, method });
-      this.sendMessage({ id, method, params });
-    });
+      if (options.timeoutMs) {
+        timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(Object.assign(new Error(`Codex app-server ${method} timed out after ${options.timeoutMs} ms.`), { rpcTimedOut: true }));
+        }, options.timeoutMs);
+      }
+      try {
+        this.sendMessage({ id, method, params });
+      } catch (error) {
+        this.pending.delete(id);
+        reject(error);
+      }
+    }).finally(() => clearTimeout(timer));
   }
 
   notify(method, params = {}) {
@@ -144,6 +182,7 @@ export class AppServerClientBase {
       if (message.error) {
         pending.reject(createProtocolError(message.error.message ?? `codex app-server ${pending.method} failed.`, message.error));
       } else {
+        if (pending.method !== "initialize") this.acceptedRequest = true;
         pending.resolve(message.result ?? {});
       }
       return;
@@ -287,11 +326,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleChunk(chunk);
     });
 
-    await this.request("initialize", {
-      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
-      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
-    });
-    this.notify("initialized", {});
+    await this.initializeProtocol();
   }
 
   // On Windows a codex.cmd shim makes the direct child cmd.exe (running node,
@@ -406,20 +441,15 @@ export class BrokerCodexAppServerClient extends AppServerClientBase {
       });
     });
 
-    await this.request("initialize", {
-      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
-      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
-    });
-    this.notify("initialized", {});
+    await this.initializeProtocol();
   }
 
   // A broker client owns no process: releasing the socket is its whole exit.
   async close() {
     if (!this.closed) {
       this.closed = true;
-      if (this.socket) {
-        this.socket.end();
-      }
+      if (this.socket) this.socket.destroy();
+      else this.handleExit(null);
     }
     await this.exitPromise;
     return { exited: true };
@@ -457,11 +487,17 @@ export class CodexAppServerClient {
         brokerEndpoint = brokerSession?.endpoint ?? null;
       }
     }
-    if (!brokerEndpoint) {
+    const connectDirect = async () => {
       const direct = new SpawnedCodexAppServerClient(cwd, options);
-      await direct.initialize();
-      return direct;
-    }
+      try {
+        await direct.initialize();
+        return direct;
+      } catch (error) {
+        await direct.close().catch(() => {});
+        throw error;
+      }
+    };
+    if (!brokerEndpoint) return connectDirect();
 
     const client = new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint });
     try {
@@ -472,12 +508,11 @@ export class CodexAppServerClient {
       // answering `initialize`. That is a race with someone else's SessionEnd, not
       // a reason to fail a background job — run on our own app-server instead.
       if (!isConnectionDropped(error)) {
+        if (options.initializeTimeoutMs) await client.close().catch(() => {});
         throw error;
       }
       await client.close().catch(() => {});
-      const direct = new SpawnedCodexAppServerClient(cwd, options);
-      await direct.initialize();
-      return direct;
+      return connectDirect();
     }
   }
 }

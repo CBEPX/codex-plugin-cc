@@ -3,6 +3,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { parseArgs, splitArgsWithVerbatimTail, splitRawArgumentString } from "./args.mjs";
+import { getPreferredCodexModel } from "./codex.mjs";
 import { readStdinIfPiped } from "./fs.mjs";
 import { loadModelCatalog, resolveModelAlias, supportedEfforts } from "./model-catalog.mjs";
 import { boundedReadView, exportReadPayload } from "./read-views.mjs";
@@ -27,7 +28,7 @@ export function printUsage() {
   console.log(
     [
       "Usage:",
-      "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|inherit>] [--review-gate-effort <effort|inherit>] [--json]",
+      "  node scripts/codex-companion.mjs setup [--model <id-or-alias>] [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|inherit>] [--review-gate-effort <effort|inherit>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark|astra|sol|luna|terra|mini>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--turn-timeout-ms <ms>] [--config key=value]... [focus text]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark|astra|sol|luna|terra|mini>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--turn-timeout-ms <ms>] [--config key=value]... [focus text]",
       "  node scripts/codex-companion.mjs task [--background|--await [--await-timeout-ms <ms>]] [--prompt-stdin] [--write] [--resume-last|--resume|--fresh] [--model <model|spark|astra|sol|luna|terra|mini>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--turn-timeout-ms <ms>] [--config key=value]... [prompt]",
@@ -73,15 +74,14 @@ export function outputReadView(payload, render, { asJson, summary, nextStep, out
   process.stdout.write(boundedReadView(payload, { summary, render, asJson: asJson === true, nextStep }).text);
 }
 
-export function normalizeRequestedModel(model) {
-  if (model == null) {
-    return null;
-  }
-  const normalized = String(model).trim();
-  if (!normalized) {
-    return null;
-  }
-  return resolveModelAlias(normalized, loadModelCatalog());
+export async function normalizeRequestedModel(model, cwd, config = null) {
+  const requested = typeof model === "string" ? model.trim() : "";
+  if (!requested) return null;
+  if (!/^[a-z0-9]+$/i.test(requested)) return requested;
+  const catalog = loadModelCatalog();
+  if (catalog.some(({ slug }) => slug === requested)) return requested;
+  const preferred = await getPreferredCodexModel(cwd, config);
+  return resolveModelAlias(requested, catalog, preferred);
 }
 
 export function normalizeReasoningEffort(effort, model = null) {

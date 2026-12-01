@@ -28,7 +28,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task --await --prompt-s
 CODEX_PROMPT_<random>
 ```
 
-  Exit 0 → return the output verbatim. Exit 3 → the output ends with a `Re-run:` line — run exactly that line (again `timeout: 600000`) until it exits 0; its output is the final job record whether the job completed, failed, or was cancelled — return it verbatim either way. Exit 1 from the first call → the job failed or was cancelled: return the output verbatim and stop.
+  Exit 0. Return the output verbatim. Exit 1. Show the failure output verbatim and stop. Exit 3. Run the exact `Re-run:` command with `timeout: 600000`. Apply these exit rules to each retry.
 - Each of those calls — the launch and any `result --wait` re-run — uses `timeout: 600000` to match the Bash tool's 10-minute cap; if one is cut off by it, the job keeps running server-side, re-run the printed `Re-run:` line with its literal job id.
 - Re-running the exact printed `Re-run:` line for this job is the only permitted follow-up; do not inspect the repository, read files, grep, cancel jobs, summarize output, or do any other follow-up work of your own.
 - You may use the `codex-prompting` skill only to tighten the user's request into a better Codex prompt before forwarding it.

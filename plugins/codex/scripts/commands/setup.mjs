@@ -9,18 +9,30 @@ import {
   resolveCommandCwd,
   resolveCommandWorkspace
 } from "../lib/cli.mjs";
-import { getCodexAuthStatus, getCodexAvailability, getSessionRuntimeStatus } from "../lib/codex.mjs";
+import { getCodexSetupInfo, getCodexAvailability, getSessionRuntimeStatus } from "../lib/codex.mjs";
+import { FALLBACK_ALIASES, loadModelCatalog, resolveModelAlias } from "../lib/model-catalog.mjs";
 import { binaryAvailable } from "../lib/process.mjs";
 import { getConfig, setConfig } from "../lib/state.mjs";
 import { resolveWorkspaceRoot } from "../lib/workspace.mjs";
 import { renderSetupReport } from "../lib/render.mjs";
 
-async function buildSetupReport(cwd, actionsTaken = []) {
+async function buildSetupReport(cwd, requestedModel, actionsTaken) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
   const npmStatus = binaryAvailable("npm", ["--version"], { cwd });
   const codexStatus = getCodexAvailability(cwd);
-  const authStatus = await getCodexAuthStatus(cwd);
+  const { auth: authStatus, provider, model, models } = await getCodexSetupInfo(cwd, codexStatus);
+  const defaultModel = model ?? models?.find((entry) => entry.isDefault)?.model ?? null;
+  const catalog = loadModelCatalog();
+  const listed = models && new Set(models.map((entry) => entry.model));
+  const checkModel = (target) => ({
+    model: target,
+    status: !listed || !target ? "unknown" : listed.has(target) ? "listed" : "not-listed"
+  });
+  const checkAlias = (alias) => checkModel(resolveModelAlias(alias, catalog, model));
+  const modelCheck = requestedModel ? checkAlias(requestedModel) : checkModel(defaultModel);
+  const aliasChecks = Object.fromEntries([...FALLBACK_ALIASES.keys()].map((alias) => [alias, checkAlias(alias)]));
+  const toolingReady = nodeStatus.available && codexStatus.available && authStatus.loggedIn;
   const config = getConfig(workspaceRoot);
 
   const nextSteps = [];
@@ -36,7 +48,11 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   }
 
   return {
-    ready: nodeStatus.available && codexStatus.available && authStatus.loggedIn,
+    ready: toolingReady && modelCheck.status === "listed",
+    toolingReady,
+    provider,
+    modelCheck,
+    aliasChecks,
     node: nodeStatus,
     npm: npmStatus,
     codex: codexStatus,
@@ -52,7 +68,7 @@ async function buildSetupReport(cwd, actionsTaken = []) {
 
 export async function handleSetup(argv) {
   const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "review-gate-model", "review-gate-effort"],
+    valueOptions: ["cwd", "model", "review-gate-model", "review-gate-effort"],
     booleanOptions: ["json", "enable-review-gate", "disable-review-gate"]
   });
   if (maybePrintCommandHelp(options)) {
@@ -78,7 +94,7 @@ export async function handleSetup(argv) {
     }
   }
   const config = getConfig(workspaceRoot);
-  const newModel = modelGiven && !isInherit(options["review-gate-model"]) ? normalizeRequestedModel(options["review-gate-model"]) : null;
+  const newModel = modelGiven && !isInherit(options["review-gate-model"]) ? await normalizeRequestedModel(options["review-gate-model"], cwd) : null;
   const effectiveModel = modelGiven ? newModel : (config.stopReviewGateModel ?? null);
   const newEffort =
     effortGiven && !isInherit(options["review-gate-effort"]) ? normalizeReasoningEffort(options["review-gate-effort"], effectiveModel) : null;
@@ -103,6 +119,6 @@ export async function handleSetup(argv) {
     actionsTaken.push(newEffort ? `Stop-time review gate effort set to ${newEffort}.` : "Stop-time review gate effort now inherits Codex config.");
   }
 
-  const finalReport = await buildSetupReport(cwd, actionsTaken);
+  const finalReport = await buildSetupReport(cwd, options.model, actionsTaken);
   outputResult(options.json ? finalReport : renderSetupReport(finalReport), options.json);
 }

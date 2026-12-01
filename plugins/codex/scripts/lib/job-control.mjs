@@ -51,7 +51,7 @@ function isProgressBlockTitle(line) {
 }
 
 export function readJobProgressPreview(logFile, maxLines = DEFAULT_MAX_PROGRESS_LINES) {
-  if (!logFile || !fs.existsSync(logFile)) {
+  if (maxLines <= 0 || !logFile || !fs.existsSync(logFile)) {
     return [];
   }
 
@@ -60,7 +60,7 @@ export function readJobProgressPreview(logFile, maxLines = DEFAULT_MAX_PROGRESS_
     .split(/\r?\n/)
     .map((line) => line.trimEnd())
     .filter(Boolean)
-    .filter((line) => line.startsWith("["))
+    .filter((line) => /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\]\s/.test(line))
     .map(stripLogPrefix)
     .filter((line) => line && !isProgressBlockTitle(line));
 
@@ -189,7 +189,7 @@ function matchJobReference(jobs, reference, predicate = () => true, options = {}
     return null;
   }
 
-  throw new Error(`No job found for "${reference}". Run /codex:status to list known jobs.`);
+  throw new Error(`No job found for "${reference}". Run /codex:status to list known jobs or use --cwd <workspace> to select the workspace that started the job.`);
 }
 
 export function buildStatusSnapshot(cwd, options = {}) {
@@ -231,10 +231,10 @@ export function buildStatusSnapshot(cwd, options = {}) {
 
 export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reapDeadJobs(workspaceRoot, listJobs(workspaceRoot)));
+  const jobs = sortJobsNewestFirst(reapDeadJobs(workspaceRoot, listJobs(workspaceRoot), { remainingMs: options.remainingMs }));
   const selected = matchJobReference(jobs, reference);
   if (!selected) {
-    throw new Error(`No job found for "${reference}". Run /codex:status to inspect known jobs.`);
+    throw new Error(`No job found for "${reference}". Run /codex:status to inspect known jobs or use --cwd <workspace> to select the workspace that started the job.`);
   }
 
   return {
@@ -249,7 +249,9 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 // "No job found" (#498/#524); the caller decides how to report an active job.
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reference ? reapDeadJobs(workspaceRoot, listJobs(workspaceRoot)) : filterJobsForSession(reapDeadJobs(workspaceRoot, listJobs(workspaceRoot))));
+  const stored = listJobs(workspaceRoot);
+  const ordered = sortJobsNewestFirst(reapDeadJobs(workspaceRoot, stored));
+  const jobs = reference ? ordered : filterJobsForSession(ordered);
   const selected = matchJobReference(
     jobs,
     reference,
