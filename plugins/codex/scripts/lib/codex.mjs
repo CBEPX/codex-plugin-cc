@@ -1500,7 +1500,9 @@ function extractFirstFencedBlock(text) {
 // ponytail: candidates nested inside a broken outer `{` (one that never closes or
 // does not parse) are not recovered, a deviation from cc-plugin-codex that keeps
 // the scan linear; add a bounded rescan if real replies need that recovery.
-function* extractJsonObjects(text) {
+const INCOMPLETE_REVIEW = Symbol("incomplete review");
+
+function* extractJsonObjects(text, reportIncomplete = false) {
   let start = -1;
   const arrayOpening = /\s*(?:[{"\[\]0-9-]|true\b|false\b|null\b)/y;
   let depth = 0;
@@ -1531,14 +1533,16 @@ function* extractJsonObjects(text) {
     } else if (char === "}" || char === "]") {
       depth -= 1;
       if (depth === 0 && text[start] === "{") {
+        const source = text.slice(start, index + 1);
         try {
-          yield JSON.parse(text.slice(start, index + 1));
+          yield JSON.parse(source);
         } catch {
-          // Continue with the next depth-zero candidate.
+          if (reportIncomplete && /^\{\s*"/.test(source)) yield INCOMPLETE_REVIEW;
         }
       }
     }
   }
+  if (reportIncomplete && depth > 0) yield INCOMPLETE_REVIEW;
 }
 
 // Parse Markdown blocks independently so unmatched braces in surrounding prose
@@ -1553,17 +1557,21 @@ function* extractReviewCandidates(text) {
     const start = openingPattern.lastIndex;
     closingPattern.lastIndex = start;
     const closing = closingPattern.exec(text);
-    if (!closing) break;
-    yield* extractJsonObjects(text.slice(offset, opening.index));
     const language = opening[2].trim();
-    if (language === "" || language === "json") {
-      const fenced = tryParseJson(text.slice(start, closing.index));
-      if (fenced.ok) yield fenced.value;
+    const jsonFence = /^json(?:[c5])?(?:\s|$)/i.test(language);
+    yield* extractJsonObjects(text.slice(offset, opening.index), true);
+    if (!closing) {
+      yield INCOMPLETE_REVIEW;
+      return;
     }
+    const body = text.slice(start, closing.index);
+    const fenced = tryParseJson(body);
+    if (fenced.ok) yield fenced.value;
+    else if (jsonFence || /^\s*(?:\{\s*"|\[)/.test(body)) yield INCOMPLETE_REVIEW;
     offset = closingPattern.lastIndex;
     openingPattern.lastIndex = offset;
   }
-  yield* extractJsonObjects(text.slice(offset));
+  yield* extractJsonObjects(text.slice(offset), true);
 }
 
 function tryParseJson(text) {
@@ -1592,7 +1600,12 @@ export function parseStructuredOutput(rawOutput, fallback = {}, validate = null)
   if (validate) {
     let candidate = null;
     let shapeError = null;
+    let incomplete = false;
     for (const value of extractReviewCandidates(text)) {
+      if (value === INCOMPLETE_REVIEW) {
+        incomplete = true;
+        continue;
+      }
       const error = validate(value);
       if (error) {
         shapeError ??= error;
@@ -1602,6 +1615,9 @@ export function parseStructuredOutput(rawOutput, fallback = {}, validate = null)
         return { parsed: null, parseError: "Multiple valid review objects in the response.", rawOutput, ...fallback };
       }
       candidate = value;
+    }
+    if (candidate !== null && incomplete) {
+      return { parsed: null, parseError: "Incomplete structured output alongside a valid review.", rawOutput, ...fallback };
     }
     return {
       parsed: candidate,

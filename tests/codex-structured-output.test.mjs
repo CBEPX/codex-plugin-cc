@@ -172,3 +172,26 @@ test("review detects competing verdicts around literal brackets and non-JSON fen
     assert.match(parsed.parseError, /multiple valid review objects/i);
   }
 });
+
+test("review rejects an approval followed by incomplete structured output", () => {
+  const block = JSON.stringify({ ...REVIEW, verdict: "needs-attention" });
+  for (const raw of [
+    BODY + "\nLiteral { in prose.\n" + block,
+    BODY + "\n```json\n" + block.slice(0, -1) + "\n```",
+    BODY + "\n```json\n" + block,
+    BODY + "\n```jsonl\n" + block,
+    BODY + "\n" + block.replace('"findings":[]', '"findings":[0,]')
+  ]) {
+    const parsed = parseStructuredOutput(raw, {}, validateReviewResultShape);
+    assert.equal(parsed.parsed, null);
+    assert.ok(parsed.parseError);
+  }
+});
+
+test("review recognizes an indented uppercase JSON fence", () => {
+  const block = JSON.stringify({ ...REVIEW, verdict: "needs-attention" });
+  const raw = BODY + "\n  ```JSON\n" + block + "\n  ```";
+  const parsed = parseStructuredOutput(raw, {}, validateReviewResultShape);
+  assert.equal(parsed.parsed, null);
+  assert.match(parsed.parseError, /multiple valid review objects/i);
+});
