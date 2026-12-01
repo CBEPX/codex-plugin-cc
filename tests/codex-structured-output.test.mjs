@@ -199,3 +199,10 @@ test("review recognizes an indented uppercase JSON fence", () => {
   assert.equal(parsed.parsed, null);
   assert.match(parsed.parseError, /multiple valid review objects/i);
 });
+
+test("review accepts Markdown link labels that start with a digit", () => {
+  const raw = "Checked [2 files](./README.md).\n" + BODY;
+  const parsed = parseStructuredOutput(raw, {}, validateReviewResultShape);
+  assert.deepEqual(parsed.parsed, REVIEW);
+  assert.equal(parsed.parseError, null);
+});

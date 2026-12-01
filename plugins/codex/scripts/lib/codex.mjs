@@ -1542,7 +1542,8 @@ function* extractJsonObjects(text, reportIncomplete = false) {
             yield value;
           }
         } catch {
-          if (reportIncomplete && (source[0] === "[" || /^\{\s*"/.test(source))) yield INCOMPLETE_REVIEW;
+          const looksStructured = /^\{\s*"/.test(source) || (source[0] === "[" && source.includes("{"));
+          if (reportIncomplete && looksStructured) yield INCOMPLETE_REVIEW;
         }
       }
     }
