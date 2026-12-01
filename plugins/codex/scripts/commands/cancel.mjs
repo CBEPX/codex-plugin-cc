@@ -63,8 +63,8 @@ export async function handleCancel(argv) {
   let turnEnded = false;
   if (!direct && turnId) {
     const stored = await waitForTerminalRecord(workspaceRoot, job.id, interrupt.interrupted ? TURN_INTERRUPT_ACK_MS : 0);
-    if (!stored) {
-      emitCancelPending({ pending: true, reason: "turn-not-interrupted", survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
+    if (!stored || (job.jobClass === "review" && stored.turnCompletionConfirmed === false)) {
+      emitCancelPending({ pending: true, reason: "turn-not-interrupted", interruptAttempted: interrupt.attempted, status: stored?.status, survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
       process.exitCode = 1;
       return;
     }
@@ -80,10 +80,14 @@ export async function handleCancel(argv) {
   if (!direct && !turnId && job.jobClass === "review") {
     return withStateLock(workspaceRoot, () => {
       const current = readStoredJob(workspaceRoot, job.id);
-      if (current?.status === "running") {
-        emitCancelPending({ pending: true, reason: "turn-not-interrupted", survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
+      if (current?.status === "running" || current?.turnCompletionConfirmed === false) {
+        emitCancelPending({ pending: true, reason: "turn-not-interrupted", interruptAttempted: interrupt.attempted, status: current.status, survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
         process.exitCode = 1;
         return;
+      }
+      if (isTerminalRecord(current)) {
+        pid = null;
+        identity = null;
       }
       finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded, options });
     });

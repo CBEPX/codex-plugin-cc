@@ -137,3 +137,38 @@ test("review rejects competing schema-valid verdicts and preserves the raw outpu
   assert.match(parsed.parseError, /multiple valid review objects/i);
   assert.equal(parsed.rawOutput, raw);
 });
+
+test("review rejects verdicts that are inside a JSON array", () => {
+  const raw = "```json\n[" + BODY + "]\n```";
+  const parsed = parseStructuredOutput(raw, {}, validateReviewResultShape);
+  assert.equal(parsed.parsed, null);
+  assert.ok(parsed.parseError);
+});
+
+test("review detects competing verdicts even when prose contains an unclosed brace", () => {
+  const block = JSON.stringify({ ...REVIEW, verdict: "needs-attention" });
+  const raw = BODY + "\nLiteral { in prose.\n```json\n" + block + "\n```";
+  const parsed = parseStructuredOutput(raw, {}, validateReviewResultShape);
+  assert.equal(parsed.parsed, null);
+  assert.match(parsed.parseError, /multiple valid review objects/i);
+});
+
+test("review ignores an invalid verdict in prose before a valid JSON block", () => {
+  const example = JSON.stringify({ ...REVIEW, verdict: "pending" });
+  const raw = example + "\n```json\n" + BODY + "\n```";
+  const parsed = parseStructuredOutput(raw, {}, validateReviewResultShape);
+  assert.deepEqual(parsed.parsed, REVIEW);
+  assert.equal(parsed.parseError, null);
+});
+
+test("review detects competing verdicts around literal brackets and non-JSON fences", () => {
+  const block = JSON.stringify({ ...REVIEW, verdict: "needs-attention" });
+  for (const raw of [
+    BODY + "\nLiteral [ in prose.\n" + block,
+    BODY + "\n```js\nconst example = {};\n```\n```json\n" + block + "\n```"
+  ]) {
+    const parsed = parseStructuredOutput(raw, {}, validateReviewResultShape);
+    assert.equal(parsed.parsed, null);
+    assert.match(parsed.parseError, /multiple valid review objects/i);
+  }
+});

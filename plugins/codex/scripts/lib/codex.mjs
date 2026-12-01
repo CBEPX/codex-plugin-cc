@@ -36,6 +36,7 @@
  *   fileChanges: ThreadItem[],
  *   commandExecutions: ThreadItem[],
  *   onProgress: ProgressReporter | null,
+ *   turnCompletionConfirmed: boolean,
  *   transport: string | null
  * }} TurnCaptureState
  */
@@ -384,6 +385,7 @@ function createTurnCaptureState(threadId, options = {}) {
     resolveCompletion,
     rejectCompletion,
     finalTurn: null,
+    turnCompletionConfirmed: false,
     completed: false,
     finalAnswerSeen: false,
     pendingCollaborations: new Set(),
@@ -647,6 +649,7 @@ function applyTurnNotification(state, message) {
         `Turn ${message.params.turn.status === "completed" ? "completed" : message.params.turn.status}.`,
         "finalizing"
       );
+      state.turnCompletionConfirmed = true;
       completeTurn(state, message.params.turn);
       break;
     default:
@@ -810,6 +813,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     });
 
     if (response.turn?.status && response.turn.status !== "inProgress") {
+      state.turnCompletionConfirmed = true;
       completeTurn(state, response.turn);
     } else if (timeoutMs > 0) {
       // Armed only once the turn is actually running: before that there is no
@@ -1234,7 +1238,7 @@ export async function runAppServerReview(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
-    emitProgress(options.onProgress, "Starting Codex review thread.", "starting");
+    emitProgress(options.onProgress, "Starting Codex review thread.", "starting", { transport: client.transport });
     const response = await startThread(client, cwd, {
       model: options.model,
       effort: options.effort,
@@ -1285,6 +1289,7 @@ export async function runAppServerReview(cwd, options = {}) {
       threadId: turnState.threadId,
       sourceThreadId,
       turnId: turnState.turnId,
+      turnCompletionConfirmed: turnState.turnCompletionConfirmed === true,
       resolved,
       reviewText: turnState.reviewText,
       reasoningSummary: turnState.reasoningSummary,
@@ -1372,7 +1377,7 @@ export async function runAppServerTurn(cwd, options = {}) {
         ephemeral: false
       });
     } else {
-      emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
+      emitProgress(options.onProgress, "Starting Codex task thread.", "starting", options.persistThread ? { transport: client.transport } : {});
       response = await startThread(client, cwd, {
         model: options.model,
         effort: options.effort,
@@ -1433,6 +1438,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       turnStatus: turnState.finalTurn?.status ?? null,
       threadId,
       turnId: turnState.turnId,
+      turnCompletionConfirmed: turnState.turnCompletionConfirmed === true,
       resolved,
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
@@ -1496,6 +1502,7 @@ function extractFirstFencedBlock(text) {
 // the scan linear; add a bounded rescan if real replies need that recovery.
 function* extractJsonObjects(text) {
   let start = -1;
+  const arrayOpening = /\s*(?:[{"\[\]0-9-]|true\b|false\b|null\b)/y;
   let depth = 0;
   let inString = false;
   let escaped = false;
@@ -1503,7 +1510,12 @@ function* extractJsonObjects(text) {
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index];
     if (depth === 0) {
-      if (char !== "{") continue;
+      if (char === "[") {
+        arrayOpening.lastIndex = index + 1;
+        if (!arrayOpening.test(text)) continue;
+      } else if (char !== "{") {
+        continue;
+      }
       start = index;
     }
     if (inString) {
@@ -1514,11 +1526,11 @@ function* extractJsonObjects(text) {
     }
     if (char === "\"") {
       inString = true;
-    } else if (char === "{") {
+    } else if (char === "{" || char === "[") {
       depth += 1;
-    } else if (char === "}") {
+    } else if (char === "}" || char === "]") {
       depth -= 1;
-      if (depth === 0) {
+      if (depth === 0 && text[start] === "{") {
         try {
           yield JSON.parse(text.slice(start, index + 1));
         } catch {
@@ -1527,6 +1539,31 @@ function* extractJsonObjects(text) {
       }
     }
   }
+}
+
+// Parse Markdown blocks independently so unmatched braces in surrounding prose
+// cannot hide a fenced verdict. Each block is visited once.
+function* extractReviewCandidates(text) {
+  const openingPattern = /^ {0,3}(`{3,})([^`\r\n]*)\r?$/gm;
+  let offset = 0;
+  let opening;
+  while ((opening = openingPattern.exec(text)) !== null) {
+    const fence = opening[1];
+    const closingPattern = new RegExp(`^ {0,3}${fence}` + "`*[ \t]*\r?$", "gm");
+    const start = openingPattern.lastIndex;
+    closingPattern.lastIndex = start;
+    const closing = closingPattern.exec(text);
+    if (!closing) break;
+    yield* extractJsonObjects(text.slice(offset, opening.index));
+    const language = opening[2].trim();
+    if (language === "" || language === "json") {
+      const fenced = tryParseJson(text.slice(start, closing.index));
+      if (fenced.ok) yield fenced.value;
+    }
+    offset = closingPattern.lastIndex;
+    openingPattern.lastIndex = offset;
+  }
+  yield* extractJsonObjects(text.slice(offset));
 }
 
 function tryParseJson(text) {
@@ -1554,14 +1591,24 @@ export function parseStructuredOutput(rawOutput, fallback = {}, validate = null)
   }
   if (validate) {
     let candidate = null;
-    for (const value of extractJsonObjects(text)) {
-      if (validate(value)) continue;
+    let shapeError = null;
+    for (const value of extractReviewCandidates(text)) {
+      const error = validate(value);
+      if (error) {
+        shapeError ??= error;
+        continue;
+      }
       if (candidate !== null) {
         return { parsed: null, parseError: "Multiple valid review objects in the response.", rawOutput, ...fallback };
       }
       candidate = value;
     }
-    if (candidate !== null) return { parsed: candidate, parseError: null, rawOutput, ...fallback };
+    return {
+      parsed: candidate,
+      parseError: candidate !== null ? null : shapeError ? `Invalid review shape: ${shapeError}` : whole.error.message,
+      rawOutput,
+      ...fallback
+    };
   }
   const fenced = extractFirstFencedBlock(text);
   const fromFence = fenced === null ? null : tryParseJson(fenced);

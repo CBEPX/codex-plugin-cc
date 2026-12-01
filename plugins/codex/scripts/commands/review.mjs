@@ -141,6 +141,7 @@ export async function executeReviewRun(request) {
       turnId: result.turnId,
       resolved: result.resolved,
       appServerExited: result.appServerExited,
+      turnCompletionConfirmed: result.turnCompletionConfirmed,
       payload,
       rendered,
       errorMessage: result.error?.message ?? null,
@@ -204,6 +205,7 @@ export async function executeReviewRun(request) {
     turnId: result.turnId,
     resolved: result.resolved,
     appServerExited: result.appServerExited,
+    turnCompletionConfirmed: result.turnCompletionConfirmed,
     payload,
     rendered: prependNotice(
       renderReviewResult(parsed, {

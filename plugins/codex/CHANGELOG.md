@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.5.0 — Unreleased
+## 1.5.0 — 2026-12-01
 
 ### Added
 - `status` and `result` take `--output <new-path>`: the complete JSON payload goes to a new file (an existing path, including a symlink, is refused; mode 0600 outside Windows) and stdout carries the receipt `{ outputFile, bytes, sha256 }`. The `status` list reports `totalJobs` and `omittedJobs`.
@@ -18,10 +18,11 @@
 - The `/codex:review` and `/codex:adversarial-review` command files no longer use Claude Code's background Bash.
 
 ### Fixed
+- Review cancellation preserves a completed result and reports pending when the shared runtime has not confirmed that the turn ended. A direct review can be cancelled while the start request is pending.
 - Focus text given to a review through `--args-stdin` reaches the prompt exactly as typed: apostrophes, quotes, backslashes and line breaks are no longer split or dropped (upstream #714).
 - `--base <ref>` that does not resolve to a commit, or that starts with `-`, fails with `Base ref "<ref>" not found in this repository; …` before a job is recorded, instead of reviewing a wide or empty diff (upstream #653, PR #658).
 - The adversarial review prompt is capped: untracked content past 262144 bytes is listed by name, and a prompt over 786432 characters is cut at a line boundary with a marker and the reviewer reads the target itself (upstream #405, PR #461).
-- The adversarial review reads its structured result when Codex wraps the JSON in a code fence (with or without the `json` tag, LF or CRLF), puts prose before or after it, or embeds the object in prose: the first fenced block wins, otherwise the first complete JSON object in the text (upstream #583; recovery as in the sister plugin).
+- The adversarial review reads its structured result when Codex wraps the JSON in a code fence (with or without the `json` tag, LF or CRLF), puts prose before or after it, or embeds the object in prose: the parser accepts one valid verdict and rejects competing verdicts (upstream #583).
 - **Security:** every command file passed the slash-command arguments through a heredoc with the fixed delimiter `CODEX_ARGS`; an argument line equal to it ended the heredoc and ran the following lines on the host shell. The delimiter is now `CODEX_ARGS_` + 8 random hex characters chosen so that no argument line equals it (the rule `/codex:rescue` already used). Present since `--args-stdin` was introduced.
 - An untracked symlink is no longer read into the adversarial review context (a link to a file outside the repository put that file into the prompt); it is listed as `(skipped: symlink)`.
 - The inline diff of an adversarial review is read within the inline limit; a diff that grew past it between measuring and reading falls back to self-collection instead of failing with `ENOBUFS`.

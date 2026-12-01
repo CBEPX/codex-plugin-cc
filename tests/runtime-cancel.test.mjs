@@ -934,3 +934,50 @@ test("cancel stays pending while a running review has no confirmed turn ID", { s
   assert.equal(JSON.parse(cancel.stdout).cancellationPending, true);
   assert.equal(readJobRecord(repo, jobId).status, "running");
 });
+
+test("cancel preserves a review timeout when the broker never confirms turn completion", { skip: IS_WIN, timeout: 35000 }, async (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "changed");
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const marker = path.join(binDir, "fake-codex-state.json");
+  const env = buildEnv(binDir, { FAKE_CODEX_IGNORE_INTERRUPT: "1", FAKE_CODEX_REVIEW_DELAY_MS: "60000" });
+  t.after(() => run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) }));
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json", "--turn-timeout-ms", "1200"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  await waitFor(() => fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, "utf8")).lastInterrupt);
+  const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env });
+  assert.equal(cancel.status, 1, jobDiagnostics(repo, jobId));
+  assert.equal(JSON.parse(cancel.stdout).cancellationPending, true);
+  assert.match(readJobRecord(repo, jobId).errorMessage, /turn may still be running/);
+});
+
+test("cancel stops a direct worker while its review start is pending", { skip: IS_WIN, timeout: 35000 }, async (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "changed");
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const marker = path.join(binDir, "fake-codex-state.json");
+  const env = buildEnv(binDir, { FAKE_CODEX_REVIEW_DELAY_MS: "15000" });
+  t.after(() => run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) }));
+  const launch = () => {
+    const started = run(process.execPath, [SCRIPT, "review", "--background", "--json"], { cwd: repo, env });
+    assert.equal(started.status, 0, started.stderr);
+    const { jobId } = JSON.parse(started.stdout);
+    killJobWorkerAfter(t, repo, jobId);
+    return jobId;
+  };
+  const shared = launch();
+  await waitFor(() => readJobRecord(repo, shared)?.turnId);
+  installFakeCodex(binDir, "review-start-silent");
+  const direct = launch();
+  await waitFor(() => JSON.parse(fs.readFileSync(marker, "utf8")).reviewStartPending);
+  const cancel = run(process.execPath, [SCRIPT, "cancel", direct, "--json"], { cwd: repo, env });
+  assert.equal(cancel.status, 0, jobDiagnostics(repo, direct));
+  assert.equal(JSON.parse(cancel.stdout).status, "cancelled");
+  assert.equal(readJobRecord(repo, shared).status, "running");
+  const clean = run(process.execPath, [SCRIPT, "cancel", shared, "--json"], { cwd: repo, env });
+  assert.equal(clean.status, 0, jobDiagnostics(repo, shared));
+});

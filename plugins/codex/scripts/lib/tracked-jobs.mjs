@@ -124,7 +124,7 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       changed = true;
     }
 
-    // Arrives with `turnId` in the same event, so both land in one patch.
+    // Reviews can publish ownership before the start RPC returns a turn ID.
     if (normalized.transport && normalized.transport !== lastTransport) {
       lastTransport = normalized.transport;
       patch.transport = normalized.transport;
@@ -249,6 +249,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         // (crash guard and reaper never do).
         workerClosed: true,
         appServerExited: execution.appServerExited === true,
+        ...(typeof execution.turnCompletionConfirmed === "boolean" ? { turnCompletionConfirmed: execution.turnCompletionConfirmed } : {}),
         result: execution.payload,
         rendered: execution.rendered
       });
