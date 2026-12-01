@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 import { parseStructuredOutput } from "../plugins/codex/scripts/lib/codex.mjs";
 
+import { validateReviewResultShape } from "../plugins/codex/scripts/lib/render.mjs";
+
 const REVIEW = { verdict: "approve", summary: "No material issues found.", findings: [], next_steps: [] };
 const BODY = JSON.stringify(REVIEW);
 const TICKS = { ...REVIEW, summary: "use ``` fences" };
@@ -125,4 +127,13 @@ test("parseStructuredOutput fails on hostile inputs", () => {
   assertParseFailure("786,432 opening braces", "{".repeat(786432));
   assertParseFailure("unterminated fence then long whitespace", "```json" + " \n".repeat(393216));
   assertParseFailure("many {x} candidates", "{x} ".repeat(100000));
+});
+
+test("review rejects competing schema-valid verdicts and preserves the raw output", () => {
+  const block = JSON.stringify({ ...REVIEW, verdict: "needs-attention" });
+  const raw = ["Example:", BODY, "Actual review:", block].join("\n");
+  const parsed = parseStructuredOutput(raw, {}, validateReviewResultShape);
+  assert.equal(parsed.parsed, null);
+  assert.match(parsed.parseError, /multiple valid review objects/i);
+  assert.equal(parsed.rawOutput, raw);
 });

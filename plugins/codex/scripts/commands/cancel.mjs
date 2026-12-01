@@ -77,6 +77,17 @@ export async function handleCancel(argv) {
     pid = null;
     identity = null;
   }
+  if (!direct && !turnId && job.jobClass === "review") {
+    return withStateLock(workspaceRoot, () => {
+      const current = readStoredJob(workspaceRoot, job.id);
+      if (current?.status === "running") {
+        emitCancelPending({ pending: true, reason: "turn-not-interrupted", survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
+        process.exitCode = 1;
+        return;
+      }
+      finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded, options });
+    });
+  }
   // win32: the broker read, the kill and the record write share one state lock.
   // A broker saves its starting record under the same lock before it spawns, so
   // none can start between this read and the kill script's snapshot. The kill

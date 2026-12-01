@@ -1494,7 +1494,7 @@ function extractFirstFencedBlock(text) {
 // ponytail: candidates nested inside a broken outer `{` (one that never closes or
 // does not parse) are not recovered, a deviation from cc-plugin-codex that keeps
 // the scan linear; add a bounded rescan if real replies need that recovery.
-function extractFirstJsonObject(text) {
+function* extractJsonObjects(text) {
   let start = -1;
   let depth = 0;
   let inString = false;
@@ -1520,14 +1520,13 @@ function extractFirstJsonObject(text) {
       depth -= 1;
       if (depth === 0) {
         try {
-          return JSON.parse(text.slice(start, index + 1));
+          yield JSON.parse(text.slice(start, index + 1));
         } catch {
           // Continue with the next depth-zero candidate.
         }
       }
     }
   }
-  return null;
 }
 
 function tryParseJson(text) {
@@ -1538,7 +1537,7 @@ function tryParseJson(text) {
   }
 }
 
-export function parseStructuredOutput(rawOutput, fallback = {}) {
+export function parseStructuredOutput(rawOutput, fallback = {}, validate = null) {
   if (!rawOutput) {
     return {
       parsed: null,
@@ -1553,12 +1552,23 @@ export function parseStructuredOutput(rawOutput, fallback = {}) {
   if (whole.ok) {
     return { parsed: whole.value, parseError: null, rawOutput, ...fallback };
   }
+  if (validate) {
+    let candidate = null;
+    for (const value of extractJsonObjects(text)) {
+      if (validate(value)) continue;
+      if (candidate !== null) {
+        return { parsed: null, parseError: "Multiple valid review objects in the response.", rawOutput, ...fallback };
+      }
+      candidate = value;
+    }
+    if (candidate !== null) return { parsed: candidate, parseError: null, rawOutput, ...fallback };
+  }
   const fenced = extractFirstFencedBlock(text);
   const fromFence = fenced === null ? null : tryParseJson(fenced);
   if (fromFence?.ok && fromFence.value !== null && typeof fromFence.value === "object") {
     return { parsed: fromFence.value, parseError: null, rawOutput, ...fallback };
   }
-  const embedded = extractFirstJsonObject(text);
+  const embedded = extractJsonObjects(text).next().value ?? null;
   if (embedded !== null) {
     return { parsed: embedded, parseError: null, rawOutput, ...fallback };
   }

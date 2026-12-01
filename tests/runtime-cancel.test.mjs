@@ -915,3 +915,22 @@ test("two background reviews at once keep their records apart; cancelling the di
   assert.deepEqual([done.transport, done.workerClosed], ["broker", true], jobDiagnostics(repo, brokered));
   assert.match(done.rendered, /Reviewed uncommitted changes/);
 });
+
+test("cancel stays pending while a running review has no confirmed turn ID", { skip: IS_WIN, timeout: 30000 }, async (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "changed");
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "review-start-silent");
+  const env = buildEnv(binDir);
+  t.after(() => run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) }));
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  const marker = path.join(binDir, "fake-codex-state.json");
+  await waitFor(() => fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, "utf8")).reviewStartPending);
+  const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env });
+  assert.equal(cancel.status, 1, `${cancel.stdout} ${cancel.stderr}`);
+  assert.equal(JSON.parse(cancel.stdout).cancellationPending, true);
+  assert.equal(readJobRecord(repo, jobId).status, "running");
+});

@@ -478,6 +478,11 @@ rl.on("line", (line) => {
       }
 
       case "review/start": {
+        if (BEHAVIOR === "review-start-silent") {
+          state.reviewStartPending = true;
+          saveState(state);
+          break;
+        }
         const thread = ensureThread(state, message.params.threadId);
         let reviewThread = thread;
         if (message.params.delivery === "detached") {

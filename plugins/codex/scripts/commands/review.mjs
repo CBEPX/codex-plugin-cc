@@ -168,7 +168,7 @@ export async function executeReviewRun(request) {
   const parsed = parseStructuredOutput(result.finalMessage, {
     status: result.status,
     failureMessage: result.error?.message ?? result.stderr
-  });
+  }, validateReviewResultShape);
   if (parsed.parseError === null) {
     const validationError = validateReviewResultShape(parsed.parsed);
     if (validationError) {
