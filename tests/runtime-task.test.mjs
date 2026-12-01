@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
@@ -9,7 +10,10 @@ import {
   FAKE_RESOLVED_SETTINGS,
   initGitRepo,
   IS_WIN,
+  jobDiagnostics,
+  killJobWorkerAfter,
   makeTempDir,
+  PLUGIN_ROOT,
   readJobRecord,
   readStateIndex,
   run,
@@ -955,7 +959,6 @@ test("task --background keeps secret --config values out of every job record", (
   const exposures = {
     "state index": fs.readFileSync(path.join(stateDir, "state.json"), "utf8"),
     "job file": fs.readFileSync(path.join(stateDir, "jobs", `${jobId}.json`), "utf8"),
-    "status --json stdout": waited.stdout,
     "result --json stdout": resultRun.stdout
   };
   for (const [label, text] of Object.entries(exposures)) {
@@ -964,6 +967,11 @@ test("task --background keeps secret --config values out of every job record", (
     assert.equal(text.includes("model_provider"), true, `${label} should still record which config keys were set`);
     assert.equal(text.includes("ollama"), false, `${label} stored a --config value; keys are recorded, values never are`);
   }
+
+  // `status` is a summary since 1.5.0: it drops `request`, so only the values' absence can be checked there.
+  assert.equal(waited.stdout.includes("SECRET_SENTINEL_42"), false, "status --json stdout leaked the secret --config value");
+  assert.equal(waited.stdout.includes("ollama"), false, "status --json stdout leaked a --config value");
+  assert.ok(JSON.parse(waited.stdout).omissions.fieldNames.includes("request"), "status --json drops the request");
 
   // The one-shot payload file is deleted by the worker once it has read it.
   assert.equal(fs.existsSync(path.join(stateDir, "jobs", `${jobId}.request.json`)), false);
@@ -1021,8 +1029,10 @@ test("a v1.1.1 record's --config values never reach status/result and are redact
   const result = run(process.execPath, [SCRIPT, "result", "task-legacy", "--json"], { cwd: repo, env });
   assert.equal(result.status, 0, result.stderr);
 
+  // `status` is a summary since 1.5.0 (no `request`): only the value's absence is checked there.
+  assert.equal(status.stdout.includes("SESSION_SECRET_FROM_1_1_1"), false, "status --json stdout leaked a legacy --config value");
+  assert.ok(JSON.parse(status.stdout).omissions.fieldNames.includes("request"), "status --json drops the request");
   const exposures = {
-    "status --json stdout": status.stdout,
     "result --json stdout": result.stdout,
     "state index": fs.readFileSync(statePath, "utf8"),
     "job file": fs.readFileSync(legacyJobFile, "utf8")
@@ -1081,7 +1091,14 @@ test("an active v1.1.1 record keeps its real --config for the worker while outpu
   const status = run(process.execPath, [SCRIPT, "status", "task-legacy-queued", "--json"], { cwd: repo, env });
   assert.equal(status.status, 0, status.stderr);
   assert.equal(status.stdout.includes("SESSION_SECRET_FROM_1_1_1"), false, "status --json leaked a legacy --config value");
-  assert.equal(status.stdout.includes("[redacted]"), true);
+  // The summary drops `request` (and `result --json` of an active job is a summary too):
+  // the full export is where the redacted request is visible.
+  const exportFile = path.join(makeTempDir(), "legacy-queued.json");
+  const exported = run(process.execPath, [SCRIPT, "status", "task-legacy-queued", "--output", exportFile], { cwd: repo, env });
+  assert.equal(exported.status, 0, exported.stderr);
+  const exportedText = fs.readFileSync(exportFile, "utf8");
+  assert.equal(exportedText.includes("SESSION_SECRET_FROM_1_1_1"), false, "status --output leaked a legacy --config value");
+  assert.equal(JSON.parse(exportedText).job.request.config["model_providers.x.http_headers.Cookie"], "[redacted]");
 
   // The worker's own read path (`readStoredJob` → `readJobFile`).
   const workerView = readJobFile(legacyJobFile);
@@ -1700,4 +1717,120 @@ test("a timed-out turn whose turn/start carried no id is still interrupted (#781
   const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
   assert.ok(fakeState.lastInterrupt?.turnId, "the turn named by turn/started must be interrupted");
   assert.equal(readJobRecord(repo).turnId, fakeState.lastInterrupt.turnId);
+});
+
+// Row 6 of the read-view table: the rescue path's awaited result is never bounded.
+test("task --await --json of a 20 KB answer prints the full record without read-view fields", { timeout: 60_000 }, (t) => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const answer = "0123456789".repeat(2000);
+  const env = buildEnv(binDir, { FAKE_CODEX_ANSWER_TEXT: answer });
+  t.after(() => {
+    try {
+      const { pid } = readJobRecord(repo);
+      if (pid) process.kill(pid, "SIGKILL");
+    } catch {}
+  });
+  const awaited = run(process.execPath, [SCRIPT, "task", "--await", "--json", "--prompt-stdin"], { cwd: repo, env, input: "a long answer please\n" });
+  assert.equal(awaited.status, 0, `${awaited.stderr}\n${jobDiagnostics(repo, readJobRecord(repo).id)}`);
+  assert.ok(Buffer.byteLength(awaited.stdout) > 8192);
+  const out = JSON.parse(awaited.stdout);
+  assert.equal("truncated" in out, false);
+  assert.equal("omissions" in out, false);
+  assert.equal(out.storedJob.result.rawOutput, answer);
+});
+
+// Before 1.5.0 a detached worker ran with stdio "ignore": whatever it printed
+// before it could write its own log (an import error, main's catch) was lost, and
+// the reaper later recorded only "worker exited before completing".
+test("a background worker that throws before it tracks its job leaves the error in the job log", { timeout: 90_000 }, async (t) => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const preload = path.join(binDir, "worker-throws.mjs");
+  fs.writeFileSync(preload, 'if (process.argv.includes("task-worker")) throw new Error("worker preload exploded");\n');
+  const env = buildEnv(binDir, { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${pathToFileURL(preload).href}`.trim() });
+
+  const launched = run(process.execPath, [SCRIPT, "task", "--background", "--json", "never runs"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId, logFile } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  await waitFor(() => fs.readFileSync(logFile, "utf8").includes("worker preload exploded"), { timeoutMs: 4000 });
+  // The reaper judges the dead worker and can still append to the log it wrote to.
+  await waitFor(() => {
+    const status = run(process.execPath, [SCRIPT, "status", jobId, "--json"], { cwd: repo, env: buildEnv(binDir) });
+    return status.status === 0 && JSON.parse(status.stdout).job.status === "failed";
+  }, { intervalMs: 500 });
+  assert.match(fs.readFileSync(logFile, "utf8"), /Marked failed: worker exited before completing/, jobDiagnostics(repo, jobId));
+});
+
+// A request file the worker cannot parse fails the job with that reason, not the
+// reaper's generic one, and the parser's text (which quotes the file, and so a
+// --config value) reaches neither the record nor the log.
+test("a background worker that cannot read its request file fails the job with the real reason", { timeout: 90_000 }, async (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const stateUrl = pathToFileURL(path.join(PLUGIN_ROOT, "scripts", "lib", "state.mjs")).href;
+  const preload = path.join(binDir, "corrupt-request.mjs");
+  fs.writeFileSync(preload, [
+    'const at = process.argv.indexOf("--job-id");',
+    'if (process.argv.includes("task-worker") && at !== -1) {',
+    `  const { resolveJobRequestFile } = await import(${JSON.stringify(stateUrl)});`,
+    '  const cwd = process.argv[process.argv.indexOf("--cwd") + 1];',
+    '  (await import("node:fs")).writeFileSync(resolveJobRequestFile(cwd, process.argv[at + 1]), \'{"config":{"auth":"sk-corrupt-secret"\');',
+    "}",
+    ""
+  ].join("\n"));
+  const env = buildEnv(binDir, { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${pathToFileURL(preload).href}`.trim() });
+
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  const failed = await waitFor(() => { const job = readJobRecord(repo, jobId); return job.status === "failed" ? job : null; });
+  assert.equal(failed.errorMessage, "worker could not start: its request file is not valid JSON", jobDiagnostics(repo, jobId));
+  const log = await waitFor(() => {
+    const text = fs.readFileSync(failed.logFile, "utf8");
+    return text.includes(`Marked failed: ${failed.errorMessage}`) ? text : null;
+  });
+  assert.equal(log.includes("sk-corrupt-secret"), false, "the parser's text never reaches the log");
+  assert.equal(fs.readFileSync(path.join(resolveStateDir(repo), "state.json"), "utf8").includes("sk-corrupt-secret"), false);
+  assert.equal(fs.existsSync(resolveJobRequestFile(repo, jobId)), false, "the unreadable payload is removed");
+});
+
+test("a background worker records failure if its request path cannot be removed", { timeout: 60_000 }, async (t) => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const stateUrl = pathToFileURL(path.join(PLUGIN_ROOT, "scripts", "lib", "state.mjs")).href;
+  const preload = path.join(binDir, "directory-request.mjs");
+  fs.writeFileSync(preload, [
+    'const at = process.argv.indexOf("--job-id");',
+    'if (process.argv.includes("task-worker") && at !== -1) {',
+    `  const { resolveJobRequestFile } = await import(${JSON.stringify(stateUrl)});`,
+    '  const cwd = process.argv[process.argv.indexOf("--cwd") + 1];',
+    '  const fs = await import("node:fs");',
+    '  const file = resolveJobRequestFile(cwd, process.argv[at + 1]);',
+    '  fs.unlinkSync(file);',
+    '  fs.mkdirSync(file);',
+    '}'
+  ].join("\n"));
+  const env = buildEnv(binDir, { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${pathToFileURL(preload).href}`.trim() });
+  const launched = run(process.execPath, [SCRIPT, "task", "--background", "--json", "never runs"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  t.after(() => {
+    const file = resolveJobRequestFile(repo, jobId);
+    if (fs.statSync(file, { throwIfNoEntry: false })?.isDirectory()) fs.rmdirSync(file);
+  });
+  const failed = await waitFor(() => {
+    const job = readJobRecord(repo, jobId);
+    return job.status === "failed" ? job : null;
+  }, { timeoutMs: 12000 });
+  assert.match(failed.errorMessage, /^worker could not start: /, jobDiagnostics(repo, jobId));
+  assert.equal(failed.requestFile, resolveJobRequestFile(repo, jobId));
 });

@@ -19,8 +19,9 @@ Core constraint:
 - Keep the framing focused on whether the current approach is the right one, what assumptions it depends on, and where the design could fail under real-world conditions.
 
 Execution mode rules:
-- If the raw arguments include `--wait`, do not ask. Run in the foreground.
-- If the raw arguments include `--background`, do not ask. Run in a Claude background task.
+- A mode flag is a `--wait` or `--background` among the leading flags: before the first word that is neither a flag nor a flag's value (`--base`, `--scope`, `--model`/`-m`, `--effort`, `--turn-timeout-ms` and `--config` each take one value), and before `--`. From that word on everything is focus text, so the same words inside the focus text are not mode flags (`investigate --background handling` has none).
+- With a `--wait` mode flag, do not ask. Run the foreground flow.
+- With a `--background` mode flag, do not ask. Run the background flow.
 - Otherwise, estimate the review size before asking:
   - For working-tree review, start with `git status --short --untracked-files=all`.
   - For working-tree review, also inspect both `git diff --shortstat --cached` and `git diff --shortstat`.
@@ -38,33 +39,31 @@ Argument handling:
 - Preserve the user's arguments exactly.
 - Do not strip `--wait` or `--background` yourself.
 - Do not weaken the adversarial framing or rewrite the user's focus text.
-- The companion script parses `--wait` and `--background`, but Claude Code's `Bash(..., run_in_background: true)` is what actually detaches the run.
+- The companion script parses `--wait` and `--background`; the companion detaches a `--background` review itself and returns at once.
 - `/codex:adversarial-review` uses the same review target selection as `/codex:review`.
 - It supports working-tree review, branch review, and `--base <ref>`.
 - It does not support `--scope staged` or `--scope unstaged`.
-- Unlike `/codex:review`, it can still take extra focus text after the flags.
+- It takes extra focus text after the flags (`/codex:review` with focus text runs this same reviewer).
+- Pass the raw arguments in a quoted heredoc whose delimiter is `CODEX_ARGS_` + 8 fresh random hex characters that do not appear as an exact line in the arguments. Never reuse a delimiter suffix that appears as an exact line in the arguments: an argument line equal to it would end the heredoc early and run the rest on the host shell.
 
 Foreground flow:
 - Run:
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" adversarial-review --args-stdin <<'CODEX_ARGS'
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" adversarial-review --args-stdin <<'CODEX_ARGS_<random>'
 $ARGUMENTS
-CODEX_ARGS
+CODEX_ARGS_<random>
 ```
 - Return the command stdout verbatim, exactly as-is.
 - Do not paraphrase, summarize, or add commentary before or after it.
 - Do not fix any issues mentioned in the review output.
 
 Background flow:
-- Launch the review with `Bash` in the background:
-```typescript
-Bash({
-  command: `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" adversarial-review --args-stdin <<'CODEX_ARGS'
+- Run:
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" adversarial-review --background --args-stdin <<'CODEX_ARGS_<random>'
 $ARGUMENTS
-CODEX_ARGS`,
-  description: "Codex adversarial review",
-  run_in_background: true
-})
+CODEX_ARGS_<random>
 ```
-- Do not call `BashOutput` or wait for completion in this turn.
-- After launching the command, tell the user: "Codex adversarial review started in the background. Check `/codex:status` for progress."
+- The command returns at once with the job id; the review runs in a detached worker.
+- Return the command stdout verbatim, exactly as-is.
+- Do not wait for the review or poll `/codex:status` in this turn.

@@ -124,7 +124,7 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       changed = true;
     }
 
-    // Arrives with `turnId` in the same event, so both land in one patch.
+    // Reviews can publish ownership before the start RPC returns a turn ID.
     if (normalized.transport && normalized.transport !== lastTransport) {
       lastTransport = normalized.transport;
       patch.transport = normalized.transport;
@@ -249,6 +249,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         // (crash guard and reaper never do).
         workerClosed: true,
         appServerExited: execution.appServerExited === true,
+        ...(typeof execution.turnCompletionConfirmed === "boolean" ? { turnCompletionConfirmed: execution.turnCompletionConfirmed } : {}),
         result: execution.payload,
         rendered: execution.rendered
       });
@@ -313,7 +314,7 @@ export async function runTrackedJob(job, runner, options = {}) {
 // it trusts, the index entry it rewrites, the artifacts it deletes — has to move
 // as one step, or a concurrent writer's prune can delete the files this just
 // wrote (or resurrect the ones it deleted).
-function markJobDead(workspaceRoot, jobSummary, errorMessage, lockWaitMs = undefined) {
+export function markJobDead(workspaceRoot, jobSummary, errorMessage, lockWaitMs = undefined) {
   return withStateLock(workspaceRoot, () => markJobDeadLocked(workspaceRoot, jobSummary, errorMessage), {
     waitMs: lockWaitMs
   });
@@ -344,12 +345,14 @@ function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
     return base;
   }
   const completedAt = nowIso();
-  // Nothing will ever read the private payload now, so it must not stay on disk
-  // (0600, possibly holding `--config` secrets) until the job is pruned. Only
-  // its path is cleared on the record: the values themselves are never lifted
-  // into the record or the state index, which `status`/`result` echo back.
-  removeJobRequestFile(workspaceRoot, jobSummary.id);
-  removeJobPidFile(workspaceRoot, jobSummary.id);
+  let requestFile = null;
+  try {
+    removeJobRequestFile(workspaceRoot, jobSummary.id);
+  } catch {
+    // Keep the path for later cleanup and persist the original failure.
+    requestFile = base.requestFile ?? null;
+    process.stderr.write(`[codex] Could not remove the private request for ${jobSummary.id}.\n`);
+  }
   const record = {
     ...base,
     status: "failed",
@@ -357,7 +360,7 @@ function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
     errorMessage,
     pid: null,
     pidIdentity: null,
-    requestFile: null,
+    requestFile,
     completedAt,
     // Keep updatedAt current so the reaped job sorts newest-first in the same
     // read that recorded it — otherwise a stale updatedAt can page it out of
@@ -371,10 +374,11 @@ function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
     phase: "failed",
     pid: null,
     pidIdentity: null,
-    requestFile: null,
+    requestFile,
     errorMessage,
     completedAt
   });
+  removeJobPidFile(workspaceRoot, jobSummary.id);
   appendLogLine(base.logFile ?? null, `Marked failed: ${errorMessage}`);
   return record;
 }
@@ -382,7 +386,7 @@ function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
 export const DEAD_WORKER_MESSAGE = "worker exited before completing";
 
 // How long a queued job may sit without a recorded pid before it counts as dead.
-// `enqueueBackgroundTask` patches the pid in immediately after the spawn, so the
+// `enqueueBackgroundJob` patches the pid in immediately after the spawn, so the
 // window is milliseconds wide in practice; the grace period only has to outlast
 // a heavily loaded machine.
 const QUEUED_WITHOUT_PID_GRACE_MS = 30000;

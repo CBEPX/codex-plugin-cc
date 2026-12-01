@@ -14,7 +14,7 @@ function read(relativePath, root = PLUGIN_ROOT) {
   return fs.readFileSync(path.join(root, relativePath), "utf8").replace(/\r\n/g, "\n");
 }
 
-test("review command uses AskUserQuestion and background Bash while staying review-only", () => {
+test("review command asks, then runs the companion (which detaches --background itself), staying review-only", () => {
   const source = read("commands/review.md");
   assert.match(source, /AskUserQuestion/);
   assert.match(source, /\bBash\(/);
@@ -22,28 +22,30 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /review-only/i);
   assert.match(source, /return Codex's output verbatim to the user/i);
   assert.match(source, /```bash/);
-  assert.match(source, /```typescript/);
-  assert.match(source, /review --args-stdin <<'CODEX_ARGS'/);
-  assert.match(source, /\[--scope auto\|working-tree\|branch\]/);
+  assert.doesNotMatch(source, /```typescript/);
+  assert.doesNotMatch(source, /run_in_background/);
+  assert.match(source, /review --args-stdin <<'CODEX_ARGS_<random>'\n\$ARGUMENTS\nCODEX_ARGS_<random>\n/);
+  assert.match(source, /review --background --args-stdin <<'CODEX_ARGS_<random>'\n\$ARGUMENTS\nCODEX_ARGS_<random>\n/);
+  assert.match(source, /\[--scope auto\|working-tree\|branch\].*\[focus \.\.\.\]/);
   assert.match(source, /\[--turn-timeout-ms <ms>\]/);
-  assert.match(source, /run_in_background:\s*true/);
-  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" review --args-stdin <<'CODEX_ARGS'\n\$ARGUMENTS\nCODEX_ARGS`/);
-  assert.match(source, /description:\s*"Codex review"/);
-  assert.match(source, /Do not call `BashOutput`/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
   assert.match(source, /git status --short --untracked-files=all/);
   assert.match(source, /git diff --shortstat/);
   assert.match(source, /Treat untracked files or directories as reviewable work/i);
   assert.match(source, /Recommend waiting only when the review is clearly tiny, roughly 1-2 files total/i);
   assert.match(source, /In every other case, including unclear size, recommend background/i);
+  assert.match(source, /A mode flag is a `--wait` or `--background` among the leading flags/);
+  assert.match(source, /the same words inside the focus text are not mode flags/i);
+  assert.doesNotMatch(source, /If the raw arguments include `--(wait|background)`/);
   assert.match(source, /The companion script parses `--wait` and `--background`/i);
-  assert.match(source, /Claude Code's `Bash\(..., run_in_background: true\)` is what actually detaches the run/i);
+  assert.match(source, /the companion detaches a `--background` review itself/i);
   assert.match(source, /When in doubt, run the review/i);
   assert.match(source, /\(Recommended\)/);
-  assert.match(source, /does not support staged-only review, unstaged-only review, or extra focus text/i);
+  assert.match(source, /does not support staged-only review or unstaged-only review/i);
+  assert.match(source, /Focus text after the flags runs the adversarial reviewer/i);
 });
 
-test("adversarial review command uses AskUserQuestion and background Bash while staying review-only", () => {
+test("adversarial review command asks, then runs the companion (which detaches --background itself), staying review-only", () => {
   const source = read("commands/adversarial-review.md");
   assert.match(source, /AskUserQuestion/);
   assert.match(source, /\bBash\(/);
@@ -51,28 +53,29 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /review-only/i);
   assert.match(source, /return Codex's output verbatim to the user/i);
   assert.match(source, /```bash/);
-  assert.match(source, /```typescript/);
-  assert.match(source, /adversarial-review --args-stdin <<'CODEX_ARGS'/);
+  assert.doesNotMatch(source, /```typescript/);
+  assert.doesNotMatch(source, /run_in_background/);
+  assert.match(source, /adversarial-review --args-stdin <<'CODEX_ARGS_<random>'\n\$ARGUMENTS\nCODEX_ARGS_<random>\n/);
+  assert.match(source, /adversarial-review --background --args-stdin <<'CODEX_ARGS_<random>'\n\$ARGUMENTS\nCODEX_ARGS_<random>\n/);
   assert.match(source, /\[--scope auto\|working-tree\|branch\].*\[focus \.\.\.\]/);
   assert.match(source, /\[--turn-timeout-ms <ms>\]/);
-  assert.match(source, /run_in_background:\s*true/);
-  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" adversarial-review --args-stdin <<'CODEX_ARGS'\n\$ARGUMENTS\nCODEX_ARGS`/);
-  assert.match(source, /description:\s*"Codex adversarial review"/);
-  assert.match(source, /Do not call `BashOutput`/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
   assert.match(source, /git status --short --untracked-files=all/);
   assert.match(source, /git diff --shortstat/);
   assert.match(source, /Treat untracked files or directories as reviewable work/i);
   assert.match(source, /Recommend waiting only when the scoped review is clearly tiny, roughly 1-2 files total/i);
   assert.match(source, /In every other case, including unclear size, recommend background/i);
+  assert.match(source, /A mode flag is a `--wait` or `--background` among the leading flags/);
+  assert.match(source, /the same words inside the focus text are not mode flags/i);
+  assert.doesNotMatch(source, /If the raw arguments include `--(wait|background)`/);
   assert.match(source, /The companion script parses `--wait` and `--background`/i);
-  assert.match(source, /Claude Code's `Bash\(..., run_in_background: true\)` is what actually detaches the run/i);
+  assert.match(source, /the companion detaches a `--background` review itself/i);
   assert.match(source, /When in doubt, run the review/i);
   assert.match(source, /\(Recommended\)/);
   assert.match(source, /uses the same review target selection as `\/codex:review`/i);
   assert.match(source, /supports working-tree review, branch review, and `--base <ref>`/i);
   assert.match(source, /does not support `--scope staged` or `--scope unstaged`/i);
-  assert.match(source, /can still take extra focus text after the flags/i);
+  assert.match(source, /takes extra focus text after the flags/i);
 });
 
 test("continue is not exposed as a user-facing command", () => {
@@ -207,15 +210,33 @@ test("transfer, result, and cancel commands are exposed as deterministic runtime
   const resultHandling = read("skills/codex-result-handling/SKILL.md");
 
   assert.match(transfer, /disable-model-invocation:\s*true/);
-  assert.match(transfer, /codex-companion\.mjs" transfer --args-stdin <<'CODEX_ARGS'/);
+  assert.match(transfer, /codex-companion\.mjs" transfer --args-stdin <<'CODEX_ARGS_<random>'/);
   assert.match(transfer, /codex resume <session-id>/);
   assert.match(result, /disable-model-invocation:\s*true/);
-  assert.match(result, /argument-hint:\s*'\[job-id\] \[--wait\] \[--timeout-ms <ms>\]'/);
-  assert.match(result, /codex-companion\.mjs" result --args-stdin <<'CODEX_ARGS'/);
+  assert.match(result, /argument-hint:\s*'\[job-id\] \[--wait\] \[--timeout-ms <ms>\] \[--output <new-path>\]'/);
+  assert.match(result, /codex-companion\.mjs" result --args-stdin <<'CODEX_ARGS_<random>'/);
   assert.match(cancel, /disable-model-invocation:\s*true/);
-  assert.match(cancel, /codex-companion\.mjs" cancel --args-stdin <<'CODEX_ARGS'/);
+  assert.match(cancel, /codex-companion\.mjs" cancel --args-stdin <<'CODEX_ARGS_<random>'/);
   assert.match(resultHandling, /do not turn a failed or incomplete Codex run into a Claude-side implementation attempt/i);
   assert.match(resultHandling, /if Codex was never successfully invoked, do not generate a substitute answer at all/i);
+});
+
+// Spec rev. 2: a truncated `result` is shown as the preview it is; the full text
+// is a second, explicit request, never an automatic `--wait` re-run.
+test("result.md presents a truncated preview as printed and fetches the full text only on request", () => {
+  const result = read("commands/result.md");
+  assert.match(result, /ends with a `Truncated:` block and a `Full output:` line/);
+  assert.match(result, /Present that preview and the `Full output:` line as printed/);
+  assert.match(result, /Do not re-run the command on your own/);
+  assert.match(
+    result,
+    /Only when the user asks for the full text, run `node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" result <id> --wait`/
+  );
+  assert.doesNotMatch(result, /present the full (command )?output/i);
+  assert.match(read("commands/status.md"), /ends with a `Truncated:` line/);
+  const receipt = /If the arguments include `--output`, the command prints a JSON receipt \(`outputFile`, `bytes`, `sha256`\) instead of the report: show it as printed\./;
+  assert.match(read("commands/status.md"), receipt);
+  assert.match(result, receipt);
 });
 
 test("internal docs use task terminology for rescue runs", () => {
@@ -261,7 +282,7 @@ test("setup command can offer Codex install and still points users to codex logi
   assert.match(setup, /argument-hint:\s*'\[--enable-review-gate\|--disable-review-gate\] \[--review-gate-model <model\|inherit>\] \[--review-gate-effort <effort\|inherit>\]'/);
   assert.match(setup, /AskUserQuestion/);
   assert.match(setup, /npm install -g @openai\/codex/);
-  assert.match(setup, /codex-companion\.mjs" setup --json --args-stdin <<'CODEX_ARGS'/);
+  assert.match(setup, /codex-companion\.mjs" setup --json --args-stdin <<'CODEX_ARGS_<random>'/);
   assert.match(readme, /!codex login/);
   assert.match(readme, /offer to install Codex for you/i);
   assert.match(readme, /\/codex:setup --enable-review-gate/);
@@ -316,8 +337,8 @@ test("command bodies hand arguments to the companion via a quoted heredoc, never
     assertArgumentsNeverReachTheShell(file, body);
     // rescue.md sends only the request prose through a randomized --prompt-stdin
     // heredoc (flags travel on the command line); the other seven command bodies
-    // keep the fixed `--args-stdin <<'CODEX_ARGS'` delimiter for their flag-only payload.
-    const expectedDelimiter = file === "rescue.md" ? /--prompt-stdin <flags> <<'CODEX_PROMPT_/ : /--args-stdin <<'CODEX_ARGS'/;
+    // use a fresh `--args-stdin <<'CODEX_ARGS_<random>'` delimiter for their argument payload.
+    const expectedDelimiter = file === "rescue.md" ? /--prompt-stdin <flags> <<'CODEX_PROMPT_/ : /--args-stdin <<'CODEX_ARGS_<random>'/;
     assert.match(body, expectedDelimiter, `${file} must pass arguments through a quoted heredoc`);
   }
 
@@ -494,4 +515,33 @@ test("leakCount accepts only LEAK* COUNT with a matching count", () => {
   for (const junk of [[], ["LEAK garbage\tjunk", "COUNT 0"], ["COUNT 3", "COUNT 0"], ["COUNT 0", "JUNK"], ["LEAK 4242 7", "COUNT 0"], ["LEAK 4242 7"], ["COUNT 1"]]) {
     assert.equal(leakCount(junk), null, JSON.stringify(junk));
   }
+});
+
+// A heredoc body line equal to its delimiter ends the heredoc early and the rest
+// runs on the host shell. Review focus text is multi-line and verbatim (#714), so
+// no heredoc a command, agent or skill tells Claude to write may use a fixed one.
+test("every heredoc in commands, agents and skills uses a fresh random delimiter and says how to choose it", () => {
+  const files = [
+    ...fs.readdirSync(path.join(PLUGIN_ROOT, "commands")).map((file) => path.join("commands", file)),
+    ...fs.readdirSync(path.join(PLUGIN_ROOT, "agents")).map((file) => path.join("agents", file)),
+    ...fs.readdirSync(path.join(PLUGIN_ROOT, "skills")).map((dir) => path.join("skills", dir, "SKILL.md")).filter((file) => fs.existsSync(path.join(PLUGIN_ROOT, file)))
+  ];
+  let heredocs = 0;
+  for (const file of files) {
+    const body = read(file);
+    assert.doesNotMatch(body, /<<(?!')/, `${file}: every heredoc must be quoted`);
+    for (const [, delimiter] of body.matchAll(/<<'([^']*)'/g)) {
+      heredocs += 1;
+      assert.match(delimiter, /^CODEX_(ARGS|PROMPT)_<random>$/, `${file}: fixed heredoc delimiter ${delimiter}`);
+      const prefix = delimiter.replace("<random>", "");
+      assert.match(
+        body,
+        new RegExp(`\`${prefix}\` \\+ 8 fresh random hex (chars|characters) that do not appear as an exact line in the (arguments|request)`),
+        `${file} must say how to choose the ${prefix} delimiter`
+      );
+      assert.match(body, /would end the heredoc early and run the rest on the host shell/, `${file} must say why`);
+    }
+  }
+  // review ×2, adversarial-review ×2, setup ×2, status, result, cancel, transfer, rescue, the agent, the runtime skill.
+  assert.equal(heredocs, 13, "every heredoc was scanned");
 });

@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { isPidAlive, parseProtocolLines, resetWindowsIdentityCircuit, runPowerShell } from "../plugins/codex/scripts/lib/process.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveJobPidFile, resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 export const IS_WIN = process.platform === "win32";
 
@@ -105,9 +105,20 @@ export function delay(ms) {
 
 // A pid that has certainly exited (a finished child), for stale-record fixtures.
 export function deadPid() {
-  const finished = run(process.execPath, ["-e", ""]);
-  if (finished.status !== 0) throw new Error(`deadPid: helper child exited ${finished.status}`);
-  return finished.pid;
+  // Windows can report a just-exited pid as alive for a moment (its handle is
+  // still open) or hand the number to a new process: wait until the liveness
+  // probe the plugin uses says "gone", and take another child if it never does.
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const finished = run(process.execPath, ["-e", ""]);
+    if (finished.status !== 0) throw new Error(`deadPid: helper child exited ${finished.status}`);
+    const deadline = Date.now() + 5000;
+    while (isPidAlive(finished.pid) !== false && Date.now() < deadline) {
+      Atomics.wait(pause, 0, 0, 50);
+    }
+    if (isPidAlive(finished.pid) === false) return finished.pid;
+  }
+  throw new Error("deadPid: no exited child's pid stayed dead");
 }
 
 export function waitForExit(child, { timeoutMs = 10000 } = {}) {
@@ -169,4 +180,20 @@ export function seededRepo() {
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
   return repo;
+}
+
+// Registered as soon as a background job's id is known, before any wait or
+// assertion. The pid is resolved when the cleanup runs, from the sidecar the
+// parent wrote (`recordWorkerPid`); no sidecar means the job reached a terminal
+// record (which removes it), so there is nothing left to kill.
+export function killJobWorkerAfter(t, repo, jobId) {
+  t.after(() => {
+    let pid;
+    try {
+      pid = JSON.parse(fs.readFileSync(resolveJobPidFile(repo, jobId), "utf8")).pid;
+    } catch {
+      return;
+    }
+    try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
+  });
 }

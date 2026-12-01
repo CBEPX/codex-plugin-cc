@@ -36,6 +36,7 @@
  *   fileChanges: ThreadItem[],
  *   commandExecutions: ThreadItem[],
  *   onProgress: ProgressReporter | null,
+ *   turnCompletionConfirmed: boolean,
  *   transport: string | null
  * }} TurnCaptureState
  */
@@ -148,6 +149,12 @@ function buildTurnInput(prompt) {
 function buildTaskThreadName(prompt) {
   const excerpt = shorten(prompt, 56);
   return excerpt ? `${TASK_THREAD_PREFIX}: ${excerpt}` : TASK_THREAD_PREFIX;
+}
+
+// Review threads persist like task threads (#529) but never carry the task
+// prefix, so findLatestTaskThread and `--resume-last` cannot pick one.
+export function buildReviewThreadName(reviewName, label) {
+  return `Codex Companion ${reviewName}: ${shorten(label, 56)}`;
 }
 
 function extractThreadId(message) {
@@ -378,6 +385,7 @@ function createTurnCaptureState(threadId, options = {}) {
     resolveCompletion,
     rejectCompletion,
     finalTurn: null,
+    turnCompletionConfirmed: false,
     completed: false,
     finalAnswerSeen: false,
     pendingCollaborations: new Set(),
@@ -641,6 +649,7 @@ function applyTurnNotification(state, message) {
         `Turn ${message.params.turn.status === "completed" ? "completed" : message.params.turn.status}.`,
         "finalizing"
       );
+      state.turnCompletionConfirmed = true;
       completeTurn(state, message.params.turn);
       break;
     default:
@@ -804,6 +813,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     });
 
     if (response.turn?.status && response.turn.status !== "inProgress") {
+      state.turnCompletionConfirmed = true;
       completeTurn(state, response.turn);
     } else if (timeoutMs > 0) {
       // Armed only once the turn is actually running: before that there is no
@@ -1228,14 +1238,14 @@ export async function runAppServerReview(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
-    emitProgress(options.onProgress, "Starting Codex review thread.", "starting");
+    emitProgress(options.onProgress, "Starting Codex review thread.", "starting", { transport: client.transport });
     const response = await startThread(client, cwd, {
       model: options.model,
       effort: options.effort,
       config: options.config,
       reviewModel: options.model,
       sandbox: "read-only",
-      ephemeral: true,
+      ephemeral: false,
       threadName: options.threadName
     });
     const sourceThreadId = response.thread.id;
@@ -1279,6 +1289,7 @@ export async function runAppServerReview(cwd, options = {}) {
       threadId: turnState.threadId,
       sourceThreadId,
       turnId: turnState.turnId,
+      turnCompletionConfirmed: turnState.turnCompletionConfirmed === true,
       resolved,
       reviewText: turnState.reviewText,
       reasoningSummary: turnState.reasoningSummary,
@@ -1366,7 +1377,7 @@ export async function runAppServerTurn(cwd, options = {}) {
         ephemeral: false
       });
     } else {
-      emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
+      emitProgress(options.onProgress, "Starting Codex task thread.", "starting", options.persistThread ? { transport: client.transport } : {});
       response = await startThread(client, cwd, {
         model: options.model,
         effort: options.effort,
@@ -1427,6 +1438,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       turnStatus: turnState.finalTurn?.status ?? null,
       threadId,
       turnId: turnState.turnId,
+      turnCompletionConfirmed: turnState.turnCompletionConfirmed === true,
       resolved,
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
@@ -1466,7 +1478,123 @@ export function buildPersistentTaskThreadName(prompt) {
   return buildTaskThreadName(prompt);
 }
 
-export function parseStructuredOutput(rawOutput, fallback = {}) {
+// Codex sometimes wraps its schema answer in a markdown fence or in prose (#583).
+// Recovery, ported from cc-plugin-codex: the whole message, else the first
+// fenced block when it holds an object or array, else the first depth-zero
+// `{…}` that parses. A reply that only quotes an object is therefore read as
+// that object (spec §Limits). The caller checks the review shape.
+
+// Match only the opening line; find the closing marker without backtracking.
+const FENCE_OPEN_PATTERN = /```(?:json)?[^\S\r\n]*\r?\n/;
+
+function extractFirstFencedBlock(text) {
+  const opening = FENCE_OPEN_PATTERN.exec(text);
+  if (!opening) return null;
+  const start = opening.index + opening[0].length;
+  const end = text.indexOf("\n```", start);
+  return end === -1 ? null : text.slice(start, end);
+}
+
+// Try complete depth-zero objects; do not recover inside broken containers.
+// The scan knows JSON strings and `\` escapes, so braces inside strings do not count.
+// ponytail: candidates nested inside a broken outer `{` (one that never closes or
+// does not parse) are not recovered, a deviation from cc-plugin-codex that keeps
+// the scan linear; add a bounded rescan if real replies need that recovery.
+const INCOMPLETE_REVIEW = Symbol("incomplete review");
+
+function* extractJsonObjects(text, reportIncomplete = false) {
+  let start = -1;
+  const arrayOpening = /\s*(?:[{"\[\]0-9-]|true\b|false\b|null\b)/y;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (depth === 0) {
+      if (char === "[") {
+        arrayOpening.lastIndex = index + 1;
+        if (!arrayOpening.test(text)) continue;
+      } else if (char !== "{") {
+        continue;
+      }
+      start = index;
+    }
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === "\"") inString = false;
+      continue;
+    }
+    if (char === "\"") {
+      inString = true;
+    } else if (char === "{" || char === "[") {
+      depth += 1;
+    } else if (char === "}" || char === "]") {
+      depth -= 1;
+      if (depth === 0 && (text[start] === "{" || reportIncomplete)) {
+        const source = text.slice(start, index + 1);
+        try {
+          const value = JSON.parse(source);
+          if (Array.isArray(value)) {
+            if (value.some((item) => item && typeof item === "object")) yield INCOMPLETE_REVIEW;
+          } else {
+            yield value;
+          }
+        } catch {
+          const looksStructured = /^\{\s*"/.test(source) || (source[0] === "[" && source.includes("{"));
+          if (reportIncomplete && looksStructured) yield INCOMPLETE_REVIEW;
+        }
+      }
+    }
+  }
+  if (reportIncomplete && depth > 0) yield INCOMPLETE_REVIEW;
+}
+
+// Parse Markdown blocks independently so unmatched braces in surrounding prose
+// cannot hide a fenced verdict. Each block is visited once.
+function* extractReviewCandidates(text) {
+  const openingPattern = /^ {0,3}(`{3,})([^`\r\n]*)\r?$/gm;
+  let offset = 0;
+  let opening;
+  while ((opening = openingPattern.exec(text)) !== null) {
+    const fence = opening[1];
+    const closingPattern = new RegExp(`^ {0,3}${fence}` + "`*[ \t]*\r?$", "gm");
+    const start = openingPattern.lastIndex;
+    closingPattern.lastIndex = start;
+    const closing = closingPattern.exec(text);
+    const language = opening[2].trim();
+    const jsonFence = /^json(?:[c5])?(?:\s|$)/i.test(language);
+    yield* extractJsonObjects(text.slice(offset, opening.index), true);
+    if (!closing) {
+      yield INCOMPLETE_REVIEW;
+      return;
+    }
+    const body = text.slice(start, closing.index);
+    const fenced = tryParseJson(body);
+    if (fenced.ok) {
+      yield fenced.value;
+      if (Array.isArray(fenced.value) && fenced.value.some((item) => item && typeof item === "object")) {
+        yield INCOMPLETE_REVIEW;
+      }
+    }
+    else if (!fenced.ok && jsonFence) yield INCOMPLETE_REVIEW;
+    else yield* extractJsonObjects(body, true);
+    offset = closingPattern.lastIndex;
+    openingPattern.lastIndex = offset;
+  }
+  yield* extractJsonObjects(text.slice(offset), true);
+}
+
+function tryParseJson(text) {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+export function parseStructuredOutput(rawOutput, fallback = {}, validate = null) {
   if (!rawOutput) {
     return {
       parsed: null,
@@ -1476,21 +1604,50 @@ export function parseStructuredOutput(rawOutput, fallback = {}) {
     };
   }
 
-  try {
+  const text = rawOutput.trim();
+  const whole = tryParseJson(text);
+  if (whole.ok) {
+    return { parsed: whole.value, parseError: null, rawOutput, ...fallback };
+  }
+  if (validate) {
+    let candidate = null;
+    let shapeError = null;
+    let incomplete = false;
+    for (const value of extractReviewCandidates(text)) {
+      if (value === INCOMPLETE_REVIEW) {
+        incomplete = true;
+        continue;
+      }
+      const error = validate(value);
+      if (error) {
+        shapeError ??= error;
+        continue;
+      }
+      if (candidate !== null) {
+        return { parsed: null, parseError: "Multiple valid review objects in the response.", rawOutput, ...fallback };
+      }
+      candidate = value;
+    }
+    if (candidate !== null && incomplete) {
+      return { parsed: null, parseError: "Incomplete structured output alongside a valid review.", rawOutput, ...fallback };
+    }
     return {
-      parsed: JSON.parse(rawOutput),
-      parseError: null,
-      rawOutput,
-      ...fallback
-    };
-  } catch (error) {
-    return {
-      parsed: null,
-      parseError: error.message,
+      parsed: candidate,
+      parseError: candidate !== null ? null : shapeError ? `Invalid review shape: ${shapeError}` : whole.error.message,
       rawOutput,
       ...fallback
     };
   }
+  const fenced = extractFirstFencedBlock(text);
+  const fromFence = fenced === null ? null : tryParseJson(fenced);
+  if (fromFence?.ok && fromFence.value !== null && typeof fromFence.value === "object") {
+    return { parsed: fromFence.value, parseError: null, rawOutput, ...fallback };
+  }
+  const embedded = extractJsonObjects(text).next().value ?? null;
+  if (embedded !== null) {
+    return { parsed: embedded, parseError: null, rawOutput, ...fallback };
+  }
+  return { parsed: null, parseError: whole.error.message, rawOutput, ...fallback };
 }
 
 export function readOutputSchema(schemaPath) {

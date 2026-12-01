@@ -23,4 +23,4 @@ goes through.
 
 ## Code path
 
-`plugins/codex/scripts/lib/state.mjs` (ticket lock, atomic writes), `plugins/codex/scripts/lib/tracked-jobs.mjs` (reaper).
+`plugins/codex/scripts/lib/state.mjs` (ticket lock, atomic writes), `plugins/codex/scripts/lib/tracked-jobs.mjs` (reaper), `plugins/codex/scripts/lib/read-views.mjs` (bounded views and export), `plugins/codex/scripts/commands/status.mjs` (status and result commands).

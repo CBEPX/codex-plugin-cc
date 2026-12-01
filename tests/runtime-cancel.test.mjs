@@ -12,6 +12,7 @@ import {
   isAlive,
   IS_WIN,
   jobDiagnostics,
+  killJobWorkerAfter,
   makeTempDir,
   readJobRecord,
   readStateIndex,
@@ -29,6 +30,7 @@ import {
   readJobFile,
   resolveJobFile,
   resolveJobPidFile,
+  resolveJobRequestFile,
   resolveStateDir,
   upsertJob,
   writeJobFile,
@@ -485,7 +487,7 @@ test("cancelling an awaited job ends the await with exit 1 and leaves a readable
     const job = JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs?.[0];
     // Wait for the worker to own the record: the turn has to be under way for
     // the cancel to have a running turn to interrupt.
-    return job && job.status === "running" && job.pid ? job.id : null;
+    return job && job.status === "running" && job.pid && job.turnId ? job.id : null;
   }, { timeoutMs: 15000 });
 
   // v1.4.1 refuses kills while the broker record has no identity (Windows start window).
@@ -493,13 +495,13 @@ test("cancelling an awaited job ends the await with exit 1 and leaves a readable
     await waitFor(() => (/^win32:\d+$/.test(loadBrokerSession(repo)?.pidIdentity ?? "") ? "ready" : null));
   }
   const cancelled = run(process.execPath, [SCRIPT, "cancel", jobId], { cwd: repo, env });
-  assert.equal(cancelled.status, 0, cancelled.stderr);
-  assert.match(cancelled.stdout, /cancelled/i);
+  assert.equal(cancelled.status, 0, `${cancelled.stderr}\n${jobDiagnostics(repo, jobId)}`);
+  assert.match(cancelled.stdout, /cancelled/i, jobDiagnostics(repo, jobId));
   assert.equal(await exited, 1);
 
   const stored = run(process.execPath, [SCRIPT, "result", jobId, "--json"], { cwd: repo, env });
   assert.equal(stored.status, 0, stored.stderr);
-  assert.equal(JSON.parse(stored.stdout).job.status, "cancelled");
+  assert.equal(JSON.parse(stored.stdout).job.status, "cancelled", jobDiagnostics(repo, jobId));
 });
 
 // Direct transport (a cold --resume-last owns its app-server): cancel sends no
@@ -740,4 +742,242 @@ test("a planted PowerShell in the workspace or a relative PATH entry is never wh
   });
   assert.match(probe.stdout.trim(), /^win32:\d+$/, probe.stderr);
   assert.equal(fs.existsSync(marker), false);
+});
+
+// Row 1 of the v1.4.2 rules for a review: queued, no turn yet. The worker is held
+// before it reads its request file, so the cancel kills it by its recorded pid and
+// identity, and commitCancel (job-control.mjs:342) releases the 0600 payload with
+// the --config secret. posix only: the removal is platform-independent, and the
+// win32 queued-window kill is the hand-made case above (L552).
+test("cancelling a background review in its queued window kills the worker and removes its request file", { skip: IS_WIN, timeout: 90_000 }, async (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const preload = path.join(binDir, "worker-blocks-at-start.mjs");
+  fs.writeFileSync(preload, 'if (process.argv.includes("task-worker")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);\n');
+  const env = buildEnv(binDir, { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${pathToFileURL(preload).href}`.trim() });
+  const secret = "sk-review-queued-secret";
+
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json", "--config", `auth_header=${secret}`], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  t.after(() => run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) }));
+  const sidecar = JSON.parse(fs.readFileSync(resolveJobPidFile(repo, jobId), "utf8"));
+  assert.ok(sidecar.identity, "recordWorkerPid proved the worker's identity");
+  const requestFile = resolveJobRequestFile(repo, jobId);
+  assert.equal(readJobRecord(repo, jobId).status, "queued", jobDiagnostics(repo, jobId));
+  assert.ok(fs.readFileSync(requestFile, "utf8").includes(secret), "the unredacted value lives only in the request file");
+
+  const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env });
+  assert.equal(cancel.status, 0, `${cancel.stderr}\n${jobDiagnostics(repo, jobId)}`);
+  const payload = JSON.parse(cancel.stdout);
+  assert.equal(payload.status, "cancelled", `cancel said: ${cancel.stdout.trim()}\n${jobDiagnostics(repo, jobId)}`);
+  assert.equal(payload.turnInterruptAttempted, false, "no turn yet: nothing to interrupt");
+  assert.equal(fs.existsSync(requestFile), false, "the private payload must not outlive the cancelled job");
+  const stored = readJobRecord(repo, jobId);
+  assert.deepEqual([stored.status, stored.requestFile], ["cancelled", null], jobDiagnostics(repo, jobId));
+  assert.equal(fs.readFileSync(path.join(resolveStateDir(repo), "state.json"), "utf8").includes(secret), false);
+  await waitFor(() => !isAlive(sidecar.pid));
+});
+
+// The built-in review's turn runs in the shared broker like a task's: cancel sends
+// turn/interrupt, waits for the worker's own terminal record and kills nothing.
+// The interrupted review ends with status 1, so the worker writes `failed`
+// (workerClosed: true); the cancel that caused it turns that record into
+// `cancelled` (turnEnded) — a `failed` record here is not the bug to fix.
+test("a brokered background built-in review is cancelled by interrupting its turn; nothing is killed", { skip: IS_WIN, timeout: 90_000 }, async (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  const env = buildEnv(binDir, { FAKE_CODEX_REVIEW_DELAY_MS: "60000" });
+  // Before anything can fail: SessionEnd tears down the broker (posix idle 5 s otherwise).
+  t.after(() => run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) }));
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  const running = await waitFor(() => { const job = readJobRecord(repo, jobId); return job.status === "running" && job.pid && job.turnId && job.transport ? job : null; });
+  assert.deepEqual([running.jobClass, running.background, running.transport], ["review", true, "broker"], jobDiagnostics(repo, jobId));
+
+  const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env });
+  assert.equal(cancel.status, 0, `${cancel.stderr}\n${jobDiagnostics(repo, jobId)}`);
+  const payload = JSON.parse(cancel.stdout);
+  assert.equal(payload.status, "cancelled", `cancel said: ${cancel.stdout.trim()}\n${jobDiagnostics(repo, jobId)}`);
+  assert.deepEqual([payload.turnInterruptAttempted, payload.turnInterrupted], [true, true]);
+  const stored = readJobRecord(repo, jobId);
+  assert.deepEqual([stored.status, stored.transport, stored.workerClosed], ["cancelled", "broker", true], jobDiagnostics(repo, jobId));
+  const log = fs.readFileSync(stored.logFile, "utf8");
+  assert.ok(log.includes("Turn interrupted.") && log.indexOf("Turn interrupted.") < log.indexOf("Cancelled by user."), `the turn ended before the cancel wrote:\n${log}`);
+  assert.deepEqual(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).lastInterrupt, { threadId: running.threadId, turnId: running.turnId });
+  await waitFor(() => !isAlive(running.pid));
+});
+
+test("a brokered background review cancel on Windows kills nothing until the turn ends and leaves the shared broker and its subtree alive", { skip: !IS_WIN, timeout: 180_000 }, async (t) => {
+  const repo = seededRepo(); fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir(); installFakeCodex(binDir);
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  // The broker's app-server ignores only the first interrupt: the first cancel must stay pending, the second ends the turn.
+  const env = buildEnv(binDir, { FAKE_CODEX_REVIEW_DELAY_MS: "60000", FAKE_CODEX_IGNORE_FIRST_INTERRUPTS: "1", CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS: "60000" });
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const jobA = JSON.parse(launched.stdout).jobId;
+  // Registered before any wait: the worker by its sidecar, the broker (60 s idle
+  // here) and its subtree by whatever record exists when the cleanup runs.
+  killJobWorkerAfter(t, repo, jobA);
+  t.after(() => {
+    const recorded = loadBrokerSession(repo);
+    if (!recorded?.pid) {
+      return;
+    }
+    let tree = [];
+    try { tree = cimTree(recorded.pid); } catch {}
+    for (const { pid } of tree) { try { process.kill(pid, "SIGKILL"); } catch {} }
+    try { process.kill(recorded.pid, "SIGKILL"); } catch {}
+  });
+  const withPid = await waitFor(() => { const j = readJobRecord(repo, jobA); return j.pid ? j : null; });
+  const running = await waitFor(() => { const j = readJobRecord(repo, jobA); return j.status === "running" && j.turnId ? j : null; });
+  assert.deepEqual([running.jobClass, running.transport], ["review", "broker"], jobDiagnostics(repo, jobA));
+  const broker = loadBrokerSession(repo);
+  assert.ok(broker?.pid, "the review worker started the shared broker");
+  const brokerTree = cimTree(broker.pid);
+  assert.ok(brokerTree.some((n) => /^cmd\.exe$/i.test(n.name)), `expected the app-server tree under the broker, got ${JSON.stringify(brokerTree)}`);
+  assert.equal(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).appServerStarts, 1);
+  const pending = run(process.execPath, [SCRIPT, "cancel", jobA, "--json"], { cwd: repo, env });
+  assert.equal(pending.status, 1, `cancel said: ${pending.stdout.trim()}\n${jobDiagnostics(repo, jobA)}`);
+  assert.deepEqual(JSON.parse(pending.stdout), { jobId: jobA, status: "running", cancellationPending: true, reason: "turn-not-interrupted" });
+  assert.equal(isAlive(withPid.pid), true, "no kill while the turn still runs in the broker");
+  assert.equal(readJobRecord(repo, jobA).status, "running", jobDiagnostics(repo, jobA));
+  assert.equal(isAlive(broker.pid), true, "the shared broker is untouched by a pending cancel");
+  assert.ok(brokerTree.every((n) => isAlive(n.pid)), "and so is its subtree");
+  const cancel = run(process.execPath, [SCRIPT, "cancel", jobA, "--json"], { cwd: repo, env });
+  assert.equal(cancel.status, 0, `${cancel.stderr}\n${jobDiagnostics(repo, jobA)}`);
+  assert.equal(JSON.parse(cancel.stdout).status, "cancelled", jobDiagnostics(repo, jobA));
+  await waitFor(() => (!isAlive(withPid.pid) ? "gone" : null));
+  assert.equal(isAlive(broker.pid), true, "the shared broker survives the review's end");
+  assert.ok(brokerTree.every((n) => isAlive(n.pid)), "the broker's subtree survives");
+  assert.deepEqual([readJobRecord(repo, jobA).status, readJobRecord(repo, jobA).transport], ["cancelled", "broker"], jobDiagnostics(repo, jobA));
+  assert.equal(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).appServerStarts, 1, "cancel started no codex of its own");
+});
+
+// Two background reviews at once: while the first holds the shared broker's
+// stream, the second worker's request gets `busy` and withAppServer retries on
+// its own app-server (lib/codex.mjs:840-862), so it records `transport: "direct"`.
+// Cancelling that one is v1.4.2 row 2 (no interrupt, verified kill of the worker
+// that owns its app-server); the brokered sibling is not touched and completes.
+// posix only: the win32 direct kill is `:617`, and a second cimTree walk per
+// worker would double the twin's runtime for no new code path.
+test("two background reviews at once keep their records apart; cancelling the direct one leaves the brokered one to complete", { skip: IS_WIN, timeout: 150_000 }, async (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  // Long enough for the direct review to be caught running and cancelled; short
+  // enough for the brokered one to finish inside the test (its wait is 90 s).
+  const env = buildEnv(binDir, { FAKE_CODEX_REVIEW_DELAY_MS: "30000" });
+  t.after(() => run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) }));
+
+  const first = run(process.execPath, [SCRIPT, "review", "--background", "--json"], { cwd: repo, env });
+  assert.equal(first.status, 0, first.stderr);
+  const brokered = JSON.parse(first.stdout).jobId;
+  killJobWorkerAfter(t, repo, brokered);
+  const brokeredRunning = await waitFor(() => { const job = readJobRecord(repo, brokered); return job.status === "running" && job.turnId && job.transport ? job : null; });
+  assert.equal(brokeredRunning.transport, "broker", jobDiagnostics(repo, brokered));
+
+  // The second is an adversarial review held 60 s by the plain-turn knob (its
+  // direct app-server inherits this env), so the cancel never races its end.
+  const second = run(process.execPath, [SCRIPT, "adversarial-review", "--background", "--json"], { cwd: repo, env: buildEnv(binDir, { FAKE_CODEX_REVIEW_DELAY_MS: "30000", FAKE_CODEX_TURN_DELAY_MS: "60000" }) });
+  assert.equal(second.status, 0, second.stderr);
+  const direct = JSON.parse(second.stdout).jobId;
+  killJobWorkerAfter(t, repo, direct);
+  assert.notEqual(direct, brokered);
+  const directRunning = await waitFor(() => { const job = readJobRecord(repo, direct); return job.status === "running" && job.pid && job.turnId && job.transport ? job : null; });
+  assert.equal(directRunning.transport, "direct", `the busy broker sends the second review to its own app-server\n${jobDiagnostics(repo, direct)}`);
+  assert.deepEqual([directRunning.kind, readJobRecord(repo, brokered).kind], ["adversarial-review", "review"], "each record keeps its own job");
+
+  const cancel = run(process.execPath, [SCRIPT, "cancel", direct, "--json"], { cwd: repo, env });
+  assert.equal(cancel.status, 0, `${cancel.stderr}\n${jobDiagnostics(repo, direct)}`);
+  const payload = JSON.parse(cancel.stdout);
+  assert.equal(payload.status, "cancelled", `cancel said: ${cancel.stdout.trim()}\n${jobDiagnostics(repo, direct)}`);
+  assert.equal(payload.turnInterruptAttempted, false, "a direct job's app-server is the worker's own");
+  await waitFor(() => !isAlive(directRunning.pid));
+  assert.deepEqual([readJobRecord(repo, direct).status, readJobRecord(repo, direct).transport], ["cancelled", "direct"], jobDiagnostics(repo, direct));
+  assert.equal(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).lastInterrupt ?? null, null, "no turn/interrupt reached either app-server");
+
+  const waited = run(process.execPath, [SCRIPT, "status", brokered, "--wait", "--timeout-ms", "90000", "--json"], { cwd: repo, env });
+  assert.equal(waited.status, 0, `${waited.stderr}\n${jobDiagnostics(repo, brokered)}`);
+  assert.equal(JSON.parse(waited.stdout).job.status, "completed", jobDiagnostics(repo, brokered));
+  const done = readJobRecord(repo, brokered);
+  assert.deepEqual([done.transport, done.workerClosed], ["broker", true], jobDiagnostics(repo, brokered));
+  assert.match(done.rendered, /Reviewed uncommitted changes/);
+});
+
+test("cancel stays pending while a running review has no confirmed turn ID", { skip: IS_WIN, timeout: 30000 }, async (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "changed");
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "review-start-silent");
+  const env = buildEnv(binDir);
+  t.after(() => run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) }));
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  const marker = path.join(binDir, "fake-codex-state.json");
+  await waitFor(() => fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, "utf8")).reviewStartPending);
+  const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env });
+  assert.equal(cancel.status, 1, `${cancel.stdout} ${cancel.stderr}`);
+  assert.equal(JSON.parse(cancel.stdout).cancellationPending, true);
+  assert.equal(readJobRecord(repo, jobId).status, "running");
+});
+
+test("cancel preserves a review timeout when the broker never confirms turn completion", { skip: IS_WIN, timeout: 35000 }, async (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "changed");
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const marker = path.join(binDir, "fake-codex-state.json");
+  const env = buildEnv(binDir, { FAKE_CODEX_IGNORE_INTERRUPT: "1", FAKE_CODEX_REVIEW_DELAY_MS: "60000" });
+  t.after(() => run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) }));
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json", "--turn-timeout-ms", "1200"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  await waitFor(() => fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, "utf8")).lastInterrupt);
+  const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env });
+  assert.equal(cancel.status, 1, jobDiagnostics(repo, jobId));
+  assert.equal(JSON.parse(cancel.stdout).cancellationPending, true);
+  assert.match(readJobRecord(repo, jobId).errorMessage, /turn may still be running/);
+});
+
+test("cancel stops a direct worker while its review start is pending", { skip: IS_WIN, timeout: 35000 }, async (t) => {
+  const repo = seededRepo();
+  fs.writeFileSync(path.join(repo, "README.md"), "changed");
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const marker = path.join(binDir, "fake-codex-state.json");
+  const env = buildEnv(binDir, { FAKE_CODEX_REVIEW_DELAY_MS: "15000" });
+  t.after(() => run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) }));
+  const launch = () => {
+    const started = run(process.execPath, [SCRIPT, "review", "--background", "--json"], { cwd: repo, env });
+    assert.equal(started.status, 0, started.stderr);
+    const { jobId } = JSON.parse(started.stdout);
+    killJobWorkerAfter(t, repo, jobId);
+    return jobId;
+  };
+  const shared = launch();
+  await waitFor(() => readJobRecord(repo, shared)?.turnId);
+  installFakeCodex(binDir, "review-start-silent");
+  const direct = launch();
+  await waitFor(() => JSON.parse(fs.readFileSync(marker, "utf8")).reviewStartPending);
+  const cancel = run(process.execPath, [SCRIPT, "cancel", direct, "--json"], { cwd: repo, env });
+  assert.equal(cancel.status, 0, jobDiagnostics(repo, direct));
+  assert.equal(JSON.parse(cancel.stdout).status, "cancelled");
+  assert.equal(readJobRecord(repo, shared).status, "running");
+  const clean = run(process.execPath, [SCRIPT, "cancel", shared, "--json"], { cwd: repo, env });
+  assert.equal(clean.status, 0, jobDiagnostics(repo, shared));
 });

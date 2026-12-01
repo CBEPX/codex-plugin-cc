@@ -9,7 +9,10 @@ import {
   initGitRepo,
   isAlive,
   IS_WIN,
+  jobDiagnostics,
+  killJobWorkerAfter,
   makeTempDir,
+  readJobRecord,
   ROOT,
   run,
   SCRIPT,
@@ -311,36 +314,46 @@ test("session end preserves background jobs and their broker so workers survive 
   assert.equal(fs.existsSync(backgroundLog), true, "background log preserved");
 });
 
-// `--background` on a review means what it means on a task: the job is
-// dispatched to outlive the session that started it. The flag was parsed and
-// then dropped, so SessionEnd pruned the review's record — and with it the
-// only way to read the review back with `/codex:result`.
-test("an adversarial review dispatched with --background survives its own session's SessionEnd", () => {
+// `--background` on a review means what it means on a task (#615): the job is a
+// detached worker that outlives the session that started it. SessionEnd must
+// leave the running worker, its record and the shared broker it talks to alone.
+test("a running background review survives its own session's SessionEnd, with its worker and the shared broker", { timeout: 120_000 }, async (t) => {
   const repo = seededRepo();
   const binDir = makeTempDir();
   installFakeCodex(binDir);
   fs.writeFileSync(path.join(repo, "README.md"), "hello world\n");
-  const env = { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "sess-current" };
-
-  const review = run(process.execPath, [SCRIPT, "adversarial-review", "--background"], { cwd: repo, env });
-  assert.equal(review.status, 0, review.stderr);
-
-  const stateFile = path.join(resolveStateDir(repo), "state.json");
-  const recorded = JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs[0];
-  assert.equal(recorded.background, true, "a --background review must be recorded as a background job");
-
-  const cleanup = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
+  const env = { ...buildEnv(binDir, { FAKE_CODEX_TURN_DELAY_MS: "60000" }), CODEX_COMPANION_SESSION_ID: "sess-current" };
+  const endSession = () => run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
     env,
     input: JSON.stringify({ hook_event_name: "SessionEnd", session_id: "sess-current", cwd: repo })
   });
-  assert.equal(cleanup.status, 0, cleanup.stderr);
+  // Registered before anything can fail: whatever happens below, the worker is
+  // killed and a second SessionEnd tears the broker down once nothing is active.
+  t.after(endSession);
 
-  assert.deepEqual(
-    JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs.map((job) => job.id),
-    [recorded.id],
-    "the background review record must survive the dispatching session's SessionEnd"
-  );
+  const review = run(process.execPath, [SCRIPT, "adversarial-review", "--background", "--json"], { cwd: repo, env });
+  assert.equal(review.status, 0, review.stderr);
+  const { jobId } = JSON.parse(review.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  const running = await waitFor(() => { const job = readJobRecord(repo, jobId); return job.status === "running" && job.pid && job.turnId && job.transport ? job : null; });
+  assert.deepEqual([running.background, running.transport], [true, "broker"], jobDiagnostics(repo, jobId));
+  const broker = loadBrokerSession(repo);
+  assert.ok(broker?.pid, `the review worker started the shared broker\n${jobDiagnostics(repo, jobId)}`);
+
+  const cleanup = endSession();
+  assert.equal(cleanup.status, 0, cleanup.stderr);
+  const stateFile = path.join(resolveStateDir(repo), "state.json");
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs.map((job) => job.id), [jobId], "the background review record must survive the dispatching session's SessionEnd");
+  assert.equal(readJobRecord(repo, jobId).status, "running", jobDiagnostics(repo, jobId));
+  assert.equal(isAlive(running.pid), true, "the review worker outlives its session");
+  assert.equal(isAlive(broker.pid), true, "the shared broker stays while the review runs");
+
+  const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env });
+  assert.equal(cancel.status, 0, `${cancel.stderr}\n${jobDiagnostics(repo, jobId)}`);
+  assert.equal(JSON.parse(cancel.stdout).status, "cancelled", jobDiagnostics(repo, jobId));
+  await waitFor(() => !isAlive(running.pid));
+  assert.equal(readJobRecord(repo, jobId).status, "cancelled", jobDiagnostics(repo, jobId));
 });
 
 test("stop hook runs a stop-time review task and blocks on findings when the review gate is enabled", () => {

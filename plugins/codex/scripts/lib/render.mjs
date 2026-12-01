@@ -23,12 +23,15 @@ function formatLineRange(finding) {
   return `:${finding.line_start}-${finding.line_end}`;
 }
 
-function validateReviewResultShape(data) {
+export function validateReviewResultShape(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     return "Expected a top-level JSON object.";
   }
   if (typeof data.verdict !== "string" || !data.verdict.trim()) {
     return "Missing string `verdict`.";
+  }
+  if (data.verdict !== "approve" && data.verdict !== "needs-attention") {
+    return "Expected verdict to be approve or needs-attention.";
   }
   if (typeof data.summary !== "string" || !data.summary.trim()) {
     return "Missing string `summary`.";
@@ -127,6 +130,9 @@ function pushJobDetails(lines, job, options = {}) {
   lines.push(`- ${formatJobLine(job)}`);
   if (job.summary) {
     lines.push(`  Summary: ${job.summary}`);
+  }
+  if (job.focusText) {
+    lines.push(`  Focus: ${shorten(job.focusText, 96)}`);
   }
   const errorText = job.errorMessage?.trim();
   if (job.status === "failed" && errorText && errorText !== job.summary?.trim()) {
@@ -501,16 +507,19 @@ export function renderCancelPending(decision, pid, jobId) {
     : decision.reason === "kill-failed" ? " (unverified)" : "";
   // The root exited but part of its tree did not: nothing "waits for the worker".
   const rootGone = survivors.length > 0 && decision.rootAlive === false;
-  const tail = rootGone
+  const tail = decision.status === "failed"
+    ? "the shared runtime has not confirmed that the turn ended. The recorded job remains failed."
+    : rootGone
     ? `worker pid ${pid} exited but part of its tree is still running (survivors: ${survivorText}); the job stays running until the reaper judges it.`
     : decision.reason === "turn-not-interrupted"
     ? "the shared runtime has not ended the turn, so the worker was not stopped; the job stays running."
     : (decision.reason === "identity-unavailable" || decision.reason === "identity-mismatch" || decision.reason === "process-missing") && decision.rootAlive === false
     ? `worker pid ${pid} exited before it could be verified; the job stays running until the reaper judges it.`
     : "the job stays running until the worker exits.";
+  const introduction = decision.interruptAttempted === false ? "No turn interrupt was sent; " : "The turn interrupt was sent; ";
   return {
-    json: { jobId, status: "running", cancellationPending: true, reason: decision.reason, ...(survivors.length > 0 ? { survivors } : {}) },
-    text: `${pending}\nThe turn interrupt was sent; ${tail} Re-run cancel or wait for result.\n`,
+    json: { jobId, status: decision.status ?? "running", cancellationPending: true, reason: decision.reason, ...(survivors.length > 0 ? { survivors } : {}) },
+    text: `${pending}\n${introduction}${tail} Re-run cancel or wait for result.\n`,
     logLine: `${pending}${suffix}`,
     diagnostic: survivors.length > 0 ? `[codex] worker tree survivors: ${survivorText}\n` : null,
   };
