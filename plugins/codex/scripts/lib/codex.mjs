@@ -802,12 +802,11 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     } catch (error) {
       if (!error.rpcTimedOut) throw error;
       state.started = true;
-      for (const message of state.bufferedNotifications) {
-        if (message.method === "turn/started" && message.params?.threadId === state.threadId) {
-          routeNotification(message);
-        }
-      }
-      await failTurnOnTimeout(client, state, timeoutMs, { startUnanswered: true });
+      state.timingOut = true;
+      state.error = { message: `turn timed out after ${timeoutMs} ms` };
+      for (const message of state.bufferedNotifications) routeNotification(message);
+      state.bufferedNotifications.length = 0;
+      if (!state.completed) await failTurnOnTimeout(client, state, timeoutMs, { startUnanswered: true });
       return await state.completion;
     }
     options.onResponse?.(response, state);

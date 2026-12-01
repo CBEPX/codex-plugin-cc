@@ -448,7 +448,8 @@ export class BrokerCodexAppServerClient extends AppServerClientBase {
   async close() {
     if (!this.closed) {
       this.closed = true;
-      this.socket?.destroy();
+      if (this.socket) this.socket.destroy();
+      else this.handleExit(null);
     }
     await this.exitPromise;
     return { exited: true };

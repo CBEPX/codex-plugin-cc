@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 
 import { CodexAppServerClient } from "./app-server.mjs";
-import { loadBrokerSession } from "./broker-lifecycle.mjs";
+import { loadBrokerSession, waitForBrokerEndpoint } from "./broker-lifecycle.mjs";
 import { isActiveJobStatus } from "./job-status.mjs";
 import { isPidAlive } from "./process.mjs";
 import { listJobs, loadState, readStoredJob, updateState, upsertJob, withStateLock, writeJobFile } from "./state.mjs";
@@ -104,7 +104,8 @@ export async function restoreOwnedThread(client, cwd, threadId, owned) {
   }, options);
   if (response.data.some((thread) => thread.id === threadId)) {
     await client.request("thread/unarchive", { threadId }, options);
-  } else if (owned.archiveState === "unknown" && loadBrokerSession(cwd)?.endpoint === owned.archiveEndpoint) {
+  } else if (owned.archiveState === "unknown" && owned.archiveEndpoint &&
+      (loadBrokerSession(cwd)?.endpoint === owned.archiveEndpoint || await waitForBrokerEndpoint(owned.archiveEndpoint, ARCHIVE_TIMEOUT_MS))) {
     throw new Error(`The archive request for ${threadId} is still unresolved. Wait for the broker to exit or for the thread to appear in the Codex archive.`);
   }
 }
@@ -146,14 +147,27 @@ export async function archiveFinishedJob(cwd, jobId) {
       if (response.data.some((thread) => thread.id === threadId)) archiveState = "archived";
     }
     if (archiveState !== "archived") {
+      if ("endpoint" in client) {
+        archiveEndpoint = client.endpoint;
+        archiveState = "unknown";
+        withStateLock(cwd, () => {
+          const job = readStoredJob(cwd, jobId);
+          if (job?.archivePid !== process.pid) throw new Error("Archive reservation was lost.");
+          const patch = { archiveEndpoint, archiveState };
+          writeJobFile(cwd, jobId, { ...job, ...patch });
+          upsertJob(cwd, { id: jobId, ...patch });
+          updateArchivePointer(cwd, jobId, patch);
+        });
+      }
       await client.request("thread/archive", { threadId }, options);
       archiveState = "archived";
+      archiveEndpoint = null;
     }
   } catch (error) {
     if (error.rpcCode === -32601) archiveState = "unsupported";
-    else if (error.rpcTimedOut && client && "endpoint" in client) {
-      archiveState = "unknown";
-      archiveEndpoint = client.endpoint;
+    else if (typeof error.rpcCode === "number") {
+      archiveState = "pending";
+      archiveEndpoint = null;
     }
   } finally {
     await client?.close().catch(() => {});

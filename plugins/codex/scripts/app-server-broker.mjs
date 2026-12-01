@@ -143,7 +143,7 @@ async function main() {
   }
 
   function clearSocketOwnership(socket) {
-    if (activeRequest?.socket === socket) {
+    if (activeRequest?.socket === socket && !activeRequest.archiving) {
       activeRequest = null;
     }
     const threads = socketThreads.get(socket);
@@ -213,7 +213,9 @@ async function main() {
         !activeRequest?.streaming && !activeStreamThreadIds?.has(threadId)) return;
     const item = params?.item;
     if (owners?.has(target) && item?.type === "collabAgentToolCall") {
-      for (const childId of item.receiverThreadIds ?? []) claimThread(target, childId);
+      for (const childId of item.receiverThreadIds ?? []) {
+        for (const owner of owners) claimThread(owner, childId);
+      }
     }
 
     send(target, message);
@@ -428,12 +430,16 @@ async function main() {
         return;
       }
       if (message.method === "thread/unsubscribe") {
+        if (activeStreamThreadIds?.has(params.threadId)) {
+          send(socket, { id: message.id, error: buildJsonRpcError(BROKER_BUSY_RPC_CODE, "Thread still has an active turn.") });
+          return;
+        }
         releaseThread(socket, params.threadId);
         send(socket, { id: message.id, result: { status: "unsubscribed" } });
         return;
       }
 
-      const request = { socket, streaming, completed: new Set() };
+      const request = { socket, streaming, archiving: message.method === "thread/archive", completed: new Set() };
       activeRequest = request;
       const resumeId = message.method === "thread/resume" ? params.threadId : null;
       const archiveId = message.method === "thread/archive" ? params.threadId : null;
@@ -465,7 +471,7 @@ async function main() {
           if (remaining > 0) pendingResumes.set(resumeId, remaining);
           else {
             pendingResumes.delete(resumeId);
-            if (!sockets.has(socket)) unsubscribeOrphan(resumeId);
+            unsubscribeOrphan(resumeId);
           }
         }
       }

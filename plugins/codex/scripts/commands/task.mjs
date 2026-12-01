@@ -41,14 +41,8 @@ import {
 const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude turn.";
 
 function findLatestResumableTaskJob(jobs) {
-  return (
-    jobs.find(
-      (job) =>
-        job.jobClass === "task" &&
-        job.threadId &&
-        !isActiveJobStatus(job.status)
-    ) ?? null
-  );
+  return jobs.filter((job) => job.jobClass === "task" && job.threadId && !isActiveJobStatus(job.status))
+    .sort((a, b) => String(b.completedAt ?? b.createdAt ?? "").localeCompare(String(a.completedAt ?? a.createdAt ?? "")))[0] ?? null;
 }
 
 async function resolveLatestTrackedTaskThread(cwd, options = {}) {

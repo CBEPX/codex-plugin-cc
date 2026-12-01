@@ -236,3 +236,13 @@ test("a broker client's close() reports its connection released", async () => {
   assert.deepEqual(await client.close(), { exited: true });
   assert.deepEqual(await client.close(), { exited: true }, "the closed branch answers the same");
 });
+
+test("a broker client can close when endpoint parsing fails before creating a socket", async () => {
+  const client = new BrokerCodexAppServerClient(process.cwd(), { brokerEndpoint: "unix:" });
+  await assert.rejects(client.initialize());
+  const outcome = await Promise.race([
+    client.close(),
+    new Promise((resolve) => setTimeout(() => resolve("close timed out"), 100))
+  ]);
+  assert.deepEqual(outcome, { exited: true });
+});
