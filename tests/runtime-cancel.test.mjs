@@ -532,7 +532,9 @@ for (const [mode, args, behavior, immune] of [
   ["cold resume while initializing", ["--resume-last"], "initialize-stalls", false],
   ["fresh bounded write while initializing", ["--fresh", "--write", "--turn-timeout-ms", "12000"], "initialize-stalls", false],
   ["broker fallback while initializing", ["--fresh"], "initialize-stalls", false],
-  ["cold resume with a SIGTERM-immune app-server", ["--resume-last"], "initialize-stalls", true]
+  ["cold resume with a SIGTERM-immune app-server", ["--resume-last"], "initialize-stalls", true],
+  ["cold resume with a stale transport snapshot", ["--resume-last"], "initialize-stalls", true],
+  ["cold resume with a legacy PID record", ["--resume-last"], "initialize-stalls", true]
 ]) {
   test(`cancel stops the direct worker for a ${mode}`, { skip: IS_WIN, timeout: 35000 }, async (t) => {
     const repo = seededRepo();
@@ -570,8 +572,33 @@ for (const [mode, args, behavior, immune] of [
     const pending = readJobRecord(repo, jobId);
     assert.equal(pending.status, "running", jobDiagnostics(repo, jobId));
     assert.ok(!pending.turnId, jobDiagnostics(repo, jobId));
+    if (mode.endsWith("legacy PID record")) {
+      writeJobFile(repo, jobId, { ...pending, pidIdentity: null });
+      upsertJob(repo, { id: jobId, pidIdentity: null });
+    }
 
-    const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env: launchEnv, timeout: 10000 });
+    const nodeArgs = [];
+    if (mode.endsWith("stale transport snapshot")) {
+      const preload = path.join(binDir, "stale-index.mjs");
+      fs.writeFileSync(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync;
+let stale = true;
+fs.readFileSync = (file, options) => {
+  const contents = read(file, options);
+  if (stale && file === ${JSON.stringify(path.join(resolveStateDir(repo), "state.json"))}) {
+    stale = false;
+    const state = JSON.parse(contents);
+    state.jobs.find(({ id }) => id === ${JSON.stringify(jobId)}).transport = null;
+    return JSON.stringify(state);
+  }
+  return contents;
+};
+syncBuiltinESMExports();
+`);
+      nodeArgs.push("--import", preload);
+    }
+    const cancel = run(process.execPath, [...nodeArgs, SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env: launchEnv, timeout: 10000 });
     const diag = `${cancel.stdout}
 ${cancel.stderr}
 ${jobDiagnostics(repo, jobId)}`;
@@ -580,7 +607,7 @@ ${jobDiagnostics(repo, jobId)}`;
     const payload = JSON.parse(cancel.stdout);
     assert.equal(payload.status, "cancelled", diag);
     assert.equal(payload.turnInterruptAttempted, false, diag);
-    assert.equal(readJobRecord(repo, jobId).status, "cancelled", diag);
+    assert.deepEqual([readJobRecord(repo, jobId).status, readJobRecord(repo, jobId).transport], ["cancelled", "direct"], diag);
     for (const pid of [pending.pid, appServerPid].filter(Boolean)) {
       assert.ok(!isAlive(pid) || /<defunct>/.test(processCommandLine(pid) ?? ""), `pid ${pid} still running
 ${diag}`);

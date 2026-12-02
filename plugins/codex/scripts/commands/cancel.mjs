@@ -64,7 +64,9 @@ export async function handleCancel(argv) {
         process.exitCode = 1;
         return null;
       }
-      finishCancel({ workspaceRoot, job, existing, pid, identity, interrupt: { attempted: false, interrupted: false }, options });
+      const currentJob = indexed ?? job;
+      const ownedGroup = process.platform !== "win32" && currentDirect && currentJob.background === true;
+      finishCancel({ workspaceRoot, job: currentJob, existing, pid, identity, interrupt: { attempted: false, interrupted: false }, ownedGroup, options });
       return null;
     });
     if (!refreshedTurn) return;
@@ -149,7 +151,7 @@ function stopDirectGroup(workspaceRoot, jobId, pid, identity) {
   const previous = Array.isArray(indexed.directCancelMembers) ? indexed.directCancelMembers : null;
   const decision = terminateOwnedPosixGroup(pid, identity, previous, (members) => {
     upsertJob(workspaceRoot, { id: jobId, directCancelMembers: members });
-  });
+  }, workerCommandLine(jobId));
   return { ...decision, causedByCancel: !decision.pending };
 }
 

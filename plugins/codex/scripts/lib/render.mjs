@@ -535,7 +535,7 @@ export function renderCancelPending(decision, pid, jobId) {
   // The root exited but part of its tree did not: nothing "waits for the worker".
   const rootGone = survivors.length > 0 && decision.rootAlive === false;
   const tail = decision.directGroup
-    ? "the job stays running until its worker and app-server exit is verified."
+    ? "the job stays running. Retry cancel to verify the worker and app-server have exited."
     : decision.status === "failed"
     ? "the shared runtime has not confirmed that the turn ended. The recorded job remains failed."
     : rootGone
@@ -548,7 +548,7 @@ export function renderCancelPending(decision, pid, jobId) {
   const introduction = decision.interruptAttempted === false ? "No turn interrupt was sent; " : "The turn interrupt was sent; ";
   return {
     json: { jobId, status: decision.status ?? "running", cancellationPending: true, reason: decision.reason, ...(survivors.length > 0 ? { survivors } : {}) },
-    text: `${pending}\n${introduction}${tail} Re-run cancel or wait for result.\n`,
+    text: `${pending}\n${introduction}${tail}${decision.directGroup ? "" : " Re-run cancel or wait for result."}\n`,
     logLine: `${pending}${suffix}`,
     diagnostic: survivors.length > 0 ? `[codex] worker tree survivors: ${survivorText}\n` : null,
   };

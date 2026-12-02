@@ -706,20 +706,29 @@ function livePosixGroupMembers(groupId) {
   return members;
 }
 
-export function terminateOwnedPosixGroup(groupId, rootIdentity, previous, saveOwnership) {
+export function terminateOwnedPosixGroup(groupId, rootIdentity, previous, saveOwnership, legacyWorkerMatch) {
   const pending = (reason, survivors = []) => ({
     pending: true,
     reason,
     survivors: survivors.map((pid) => ({ pid }))
   });
-  if (!Number.isInteger(groupId) || groupId <= 1 || groupId === process.pid || typeof rootIdentity !== "string" || !rootIdentity) {
+  if (!Number.isInteger(groupId) || groupId <= 1 || groupId === process.pid) {
     return pending("identity-unavailable");
   }
 
+  const trustedPs = (_command, args, options) => runCommand("/bin/ps", args, options);
   const lookup = (pid, timeoutMs) => getProcessIdentity(pid, {
     timeoutMs,
-    runCommandImpl: (_command, args, options) => runCommand("/bin/ps", args, options)
+    runCommandImpl: trustedPs
   });
+  if (!rootIdentity && !previous) {
+    const identity = lookup(groupId, 200);
+    const commandLine = processCommandLine(groupId, { timeoutMs: 200, runCommandImpl: trustedPs });
+    if (!identity || !commandLine || !legacyWorkerMatch.test(commandLine)) {
+      return pending("identity-unavailable");
+    }
+    rootIdentity = identity;
+  }
   const root = { pid: groupId, identity: rootIdentity };
   const pause = new Int32Array(new SharedArrayBuffer(4));
   let ownership = previous;
