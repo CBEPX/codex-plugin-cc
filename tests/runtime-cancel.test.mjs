@@ -534,6 +534,7 @@ for (const [mode, args, behavior, immune] of [
   ["broker fallback while initializing", ["--fresh"], "initialize-stalls", false],
   ["cold resume with a SIGTERM-immune app-server", ["--resume-last"], "initialize-stalls", true],
   ["cold resume with a stale transport snapshot", ["--resume-last"], "initialize-stalls", true],
+  ["fresh bounded write with a turn ID and stale transport snapshot", ["--fresh", "--write", "--turn-timeout-ms", "12000"], "review-ok", true],
   ["cold resume with a legacy PID record", ["--resume-last"], "initialize-stalls", true]
 ]) {
   test(`cancel stops the direct worker for a ${mode}`, { skip: IS_WIN, timeout: 35000 }, async (t) => {
@@ -550,6 +551,7 @@ for (const [mode, args, behavior, immune] of [
     const launchEnv = {
       ...env,
       ...(mode.startsWith("broker fallback") ? { CODEX_COMPANION_APP_SERVER_ENDPOINT: `unix:${path.join(binDir, "missing.sock")}` } : {}),
+      ...(behavior === "review-ok" ? { FAKE_CODEX_TURN_DELAY_MS: "60000", FAKE_CODEX_RECORD_INITIALIZE: "1" } : {}),
       ...(immune ? { FAKE_CODEX_IGNORE_SIGTERM: "1" } : {})
     };
     let appServerPid;
@@ -563,18 +565,23 @@ for (const [mode, args, behavior, immune] of [
     assert.equal(launch.status, 0, launch.stderr);
     const { jobId } = JSON.parse(launch.stdout);
     killJobWorkerAfter(t, repo, jobId);
-    if (behavior === "initialize-stalls") {
+    if (behavior !== "turn-start-silent") {
       appServerPid = await waitFor(() => fs.existsSync(initMarker) && Number(fs.readFileSync(initMarker, "utf8")), { timeoutMs: 15000 });
       assert.equal(isAlive(appServerPid), true, jobDiagnostics(repo, jobId));
     } else {
       await waitFor(() => fs.existsSync(path.join(binDir, "turn-start-pending")), { timeoutMs: 15000 });
     }
-    const pending = readJobRecord(repo, jobId);
+    const pending = behavior === "review-ok"
+      ? await waitFor(() => {
+        const record = readJobRecord(repo, jobId);
+        return record.turnId ? record : null;
+      })
+      : readJobRecord(repo, jobId);
     assert.equal(pending.status, "running", jobDiagnostics(repo, jobId));
-    assert.ok(!pending.turnId, jobDiagnostics(repo, jobId));
+    assert.equal(Boolean(pending.turnId), behavior === "review-ok", jobDiagnostics(repo, jobId));
     if (mode.endsWith("legacy PID record")) {
-      writeJobFile(repo, jobId, { ...pending, pidIdentity: null });
-      upsertJob(repo, { id: jobId, pidIdentity: null });
+      writeJobFile(repo, jobId, { ...pending, pidIdentity: undefined });
+      upsertJob(repo, { id: jobId, pidIdentity: undefined });
     }
 
     const nodeArgs = [];

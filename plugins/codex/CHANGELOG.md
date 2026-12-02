@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.5.3 — 2026-12-02
+
+### Fixed
+
+- `cancel` tracks direct app-server startup, including fallback from a busy broker. It reports `cancellationPending` when it cannot confirm shutdown (#20).
+
+### Tests
+
+- Verify same-thread resume after a terminal capacity error on direct transport.
+- Wait for broker socket shutdown before the second shutdown trigger in the broker test.
+
+### Known limitations
+
+- The historical active-writer error after a capacity failure remains under investigation (#21).
+
 ## 1.5.2 — 2026-12-02
 
 ### Tests

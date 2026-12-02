@@ -3,7 +3,9 @@ import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import childProcess, { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { IS_WIN, makeTempDir, run } from "./helpers.mjs";
@@ -21,6 +23,7 @@ import {
   runCommand,
   runPowerShell,
   systemRoot,
+  terminateOwnedPosixGroup,
   terminateProcessTree,
   terminateRecordedProcess,
   workerCommandLine
@@ -35,6 +38,27 @@ const PROBE_PID = process.pid === 4242 ? 4243 : 4242;
 const PS_UNDER = "D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const existsPs = (p) => p === PS_UNDER;
 const psBase = { env: { SystemRoot: "D:\\Win" }, timeoutMs: 1000, existsSyncImpl: existsPs };
+
+test("Linux confirms the exit of an owned process group without procps", { skip: process.platform !== "linux" }, async () => {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  const originalSpawnSync = childProcess.spawnSync;
+  try {
+    await once(child, "spawn");
+    const exited = once(child, "exit");
+    childProcess.spawnSync = (command, args, options) => command === "/bin/ps"
+      ? { status: null, signal: null, stdout: "", stderr: "", error: Object.assign(new Error("ps unavailable"), { code: "ENOENT" }) }
+      : originalSpawnSync(command, args, options);
+    syncBuiltinESMExports();
+
+    const decision = terminateOwnedPosixGroup(child.pid, getProcessIdentity(child.pid), null, () => {}, /unused/);
+    assert.deepEqual(decision, { pending: false });
+    await exited;
+  } finally {
+    childProcess.spawnSync = originalSpawnSync;
+    syncBuiltinESMExports();
+    child.kill("SIGKILL");
+  }
+});
 
 test("terminateProcessTree uses taskkill on Windows", () => {
   let captured = null;

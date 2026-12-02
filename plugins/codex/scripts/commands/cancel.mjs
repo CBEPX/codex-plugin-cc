@@ -28,34 +28,33 @@ export async function handleCancel(argv) {
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
-  const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
-  const existing = readStoredJob(workspaceRoot, job.id) ?? {};
-  let threadId = existing.threadId ?? job.threadId ?? null;
-  let turnId = existing.turnId ?? job.turnId ?? null;
-  // A direct worker owns its app-server: a second client cannot reach it (it
-  // would start a codex of its own), and the kill below takes it down.
-  // Require agreement between the index and job file before trusting a direct
-  // record. A torn or forged record takes the brokered path.
-  const direct = existing.transport === "direct" && job.transport === "direct";
+  const { workspaceRoot, job: selected } = resolveCancelableJob(cwd, reference, { env: process.env });
 
-  if (!direct && !turnId && (!job.jobClass || job.jobClass === "review" || job.jobClass === "task")) {
-    const refreshedTurn = withStateLock(workspaceRoot, () => {
-      const current = readStoredJob(workspaceRoot, job.id);
-      // The index can receive a progress patch before the per-job record does.
-      const indexed = listJobs(workspaceRoot).find((entry) => entry.id === job.id);
-      const { pid, identity } = resolveJobPid(workspaceRoot, indexed ?? job);
+  // Progress can publish a direct fallback between selection and cancellation.
+  // Read both ownership records under the same lock as publication and spawn
+  // before deciding whether a shared interrupt is safe.
+  const route = withStateLock(workspaceRoot, () => {
+    const current = readStoredJob(workspaceRoot, selected.id);
+    const indexed = listJobs(workspaceRoot).find(({ id }) => id === selected.id);
+    const job = indexed ?? selected;
+    const existing = current ?? {};
+    const threadId = current?.threadId ?? job.threadId ?? null;
+    const turnId = current?.turnId ?? job.turnId ?? null;
+    const { pid, identity } = resolveJobPid(workspaceRoot, job);
+    const noInterrupt = { attempted: false, interrupted: false };
+    if (current?.transport === "direct" && indexed?.transport === "direct") {
+      const ownedGroup = process.platform !== "win32" && job.background === true;
+      finishCancel({ workspaceRoot, job, existing, pid, identity, interrupt: noInterrupt, ownedGroup, options });
+      return null;
+    }
+
+    if ((!turnId || !threadId) && (!job.jobClass || job.jobClass === "review" || job.jobClass === "task")) {
       if (current?.turnCompletionConfirmed !== false && isTerminalRecord(current)) {
-        finishCancel({ workspaceRoot, job, existing, pid: null, identity: null, interrupt: { attempted: false, interrupted: false }, options });
+        finishCancel({ workspaceRoot, job, existing, pid: null, identity: null, interrupt: noInterrupt, options });
         return null;
       }
-      const currentDirect = current?.transport === "direct" && indexed?.transport === "direct";
-      const latestTurnId = current?.turnId ?? indexed?.turnId;
-      const latestThreadId = current?.threadId ?? indexed?.threadId;
-      if (!currentDirect && latestTurnId && latestThreadId) {
-        return { turnId: latestTurnId, threadId: latestThreadId };
-      }
       // Older workers may dispatch before recording their transport.
-      const startUnconfirmed = !currentDirect && [current, indexed].some((record) =>
+      const startUnconfirmed = [current, indexed].some((record) =>
         record?.status === "running" &&
         (job.jobClass === "review" || record.transport === "broker" || record.phase === "starting")
       );
@@ -64,18 +63,15 @@ export async function handleCancel(argv) {
         process.exitCode = 1;
         return null;
       }
-      const currentJob = indexed ?? job;
-      const ownedGroup = process.platform !== "win32" && currentDirect && currentJob.background === true;
-      finishCancel({ workspaceRoot, job: currentJob, existing, pid, identity, interrupt: { attempted: false, interrupted: false }, ownedGroup, options });
+      finishCancel({ workspaceRoot, job, existing, pid, identity, interrupt: noInterrupt, options });
       return null;
-    });
-    if (!refreshedTurn) return;
-    ({ threadId, turnId } = refreshedTurn);
-  }
+    }
+    return { job, existing, threadId, turnId };
+  });
+  if (!route) return;
+  const { job, existing, threadId, turnId } = route;
 
-  const interrupt = direct
-    ? { attempted: false, interrupted: false, transport: "direct", detail: "direct transport: the kill stops the worker's own app-server" }
-    : await interruptAppServerTurn(cwd, { threadId, turnId });
+  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,
@@ -94,7 +90,7 @@ export async function handleCancel(argv) {
   // whether or not the interrupt was acknowledged (a zero window reads once).
   // Without a turn ID, check whether a worker can be starting a shared turn.
   let turnEnded = false;
-  if (!direct && turnId) {
+  if (turnId) {
     const stored = await waitForTerminalRecord(workspaceRoot, job.id, interrupt.interrupted ? TURN_INTERRUPT_ACK_MS : 0);
     if (!stored || (job.jobClass === "review" && stored.turnCompletionConfirmed === false)) {
       emitCancelPending({ pending: true, reason: "turn-not-interrupted", interruptAttempted: interrupt.attempted, status: stored?.status, survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
@@ -114,9 +110,8 @@ export async function handleCancel(argv) {
   // A broker saves its starting record under the same lock before it spawns, so
   // none can start between this read and the kill script's snapshot. The kill
   // is bounded like SessionEnd's win32 step, under the other takers' lock wait.
-  const ownedGroup = process.platform !== "win32" && direct && job.background === true;
-  if (process.platform === "win32" || ownedGroup) {
-    withStateLock(workspaceRoot, () => finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded, ownedGroup, options }));
+  if (process.platform === "win32") {
+    withStateLock(workspaceRoot, () => finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded, options }));
   } else {
     finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded, options });
   }
@@ -145,7 +140,7 @@ function stopDirectGroup(workspaceRoot, jobId, pid, identity) {
     return { pending: false, causedByCancel: false };
   }
   const indexed = listJobs(workspaceRoot).find(({ id }) => id === jobId);
-  if (stored?.transport !== "direct" || indexed?.transport !== "direct" || indexed.pid !== pid || indexed.pidIdentity !== identity) {
+  if (stored?.transport !== "direct" || indexed?.transport !== "direct" || indexed.pid !== pid || (indexed.pidIdentity ?? null) !== identity) {
     return { pending: true, reason: "identity-unavailable", survivors: [] };
   }
   const previous = Array.isArray(indexed.directCancelMembers) ? indexed.directCancelMembers : null;
