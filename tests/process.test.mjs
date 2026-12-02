@@ -30,7 +30,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TEST_ENV_URL = pathToFileURL(path.join(ROOT, "tests", "test-env.mjs")).href;
 const PROCESS_MJS_URL = pathToFileURL(path.join(ROOT, "plugins", "codex", "scripts", "lib", "process.mjs")).href;
 
-// Identity probes cache the current process separately from other PIDs.
+// Keep fixture PIDs distinct from process.pid. The self-identity cache also stores mocked probe results.
 const PROBE_PID = process.pid === 4242 ? 4243 : 4242;
 const PS_UNDER = "D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const existsPs = (p) => p === PS_UNDER;
@@ -106,7 +106,7 @@ test("terminateProcessTree never signals the bare pid after the group kill fails
   assert.deepEqual([outcome.attempted, outcome.delivered, outcome.method, outcome.groupGone], [true, false, "process-group", true]);
 });
 
-const LINUX_STAT = (starttime) => `${PROBE_PID} (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 ${starttime} 0 0 0`;
+const LINUX_STAT = (starttime, pid = PROBE_PID) => `${pid} (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 ${starttime} 0 0 0`;
 const groupEsrchKill = (calls) => (pid, signal) => {
   calls.push([pid, signal]);
   if (pid < 0) {
@@ -280,7 +280,7 @@ test("runCommand clamps a fractional, zero or negative timeout to an integer >= 
 
 test("terminateRecordedProcess refuses on identity mismatch and without identity on win32", () => {
   let killed = false;
-  const mismatch = terminateRecordedProcess(PROBE_PID, { identity: "linux:1", platform: "linux", readFileSyncImpl: () => `${PROBE_PID} (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 999 0 0 0`, killImpl: () => { killed = true; } });
+  const mismatch = terminateRecordedProcess(PROBE_PID, { identity: "linux:1", platform: "linux", readFileSyncImpl: () => LINUX_STAT(999), killImpl: () => { killed = true; } });
   assert.equal(mismatch.attempted, false);
   assert.equal(mismatch.reason, "identity-mismatch");
   assert.equal(killed, false);
@@ -592,10 +592,13 @@ test("getProcessIdentity on win32 is null on junk output, timeout, exit 244, a s
 });
 
 test("getProcessIdentities on posix equals the per-pid probe", () => {
-  const [first, second] = [41, 42].map((pid) => pid === process.pid ? 43 : pid);
-  const readFileSyncImpl = (p) => `${p.split("/")[2]} (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 ${p.includes(`/${first}/`) ? 111 : 222} 0 0 0`;
-  const map = getProcessIdentities([first, second], { platform: "linux", readFileSyncImpl });
-  assert.deepEqual([...map.entries()], [[first, "linux:111"], [second, "linux:222"]]);
+  const second = process.pid === 4244 ? 4245 : 4244;
+  const readFileSyncImpl = (file) => {
+    const pid = Number(file.split("/")[2]);
+    return LINUX_STAT(pid === PROBE_PID ? 111 : 222, pid);
+  };
+  const map = getProcessIdentities([PROBE_PID, second], { platform: "linux", readFileSyncImpl });
+  assert.deepEqual([...map.entries()], [[PROBE_PID, "linux:111"], [second, "linux:222"]]);
 });
 
 // Two fresh, unrelated node processes must agree on the same live pid's win32
