@@ -4,7 +4,7 @@ import { maybePrintCommandHelp, outputCommandResult, parseCommandInput, resolveC
 import { interruptAppServerTurn, TURN_INTERRUPT_ACK_MS } from "../lib/codex.mjs";
 import { isTerminalRecord } from "../lib/job-status.mjs";
 import { isPidAlive, terminateRecordedProcess, workerCommandLine } from "../lib/process.mjs";
-import { nowIso, readStoredJob, resolveJobPid, withStateLock } from "../lib/state.mjs";
+import { listJobs, nowIso, readStoredJob, resolveJobPid, withStateLock } from "../lib/state.mjs";
 import {
   brokerExclusion,
   brokerPresence,
@@ -30,8 +30,8 @@ export async function handleCancel(argv) {
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
   const existing = readStoredJob(workspaceRoot, job.id) ?? {};
-  const threadId = existing.threadId ?? job.threadId ?? null;
-  const turnId = existing.turnId ?? job.turnId ?? null;
+  let threadId = existing.threadId ?? job.threadId ?? null;
+  let turnId = existing.turnId ?? job.turnId ?? null;
   // A direct worker owns its app-server: a second client cannot reach it (it
   // would start a codex of its own), and the kill below takes it down.
   // Defense in depth: the updater patches the index under the state lock, then
@@ -39,6 +39,36 @@ export async function handleCancel(argv) {
   // the index does not is forged or torn, and the brokered path (no kill
   // without the turn's end) is the safe one.
   const direct = existing.transport === "direct" && job.transport === "direct";
+
+  if (!direct && !turnId && (job.jobClass === "review" || job.jobClass === "task")) {
+    const refreshedTurn = withStateLock(workspaceRoot, () => {
+      const current = readStoredJob(workspaceRoot, job.id);
+      // The index can receive a progress patch before the per-job record does.
+      const indexed = listJobs(workspaceRoot).find((entry) => entry.id === job.id);
+      const { pid, identity } = resolveJobPid(workspaceRoot, indexed ?? job);
+      if (isTerminalRecord(current)) {
+        finishCancel({ workspaceRoot, job, existing, pid: null, identity: null, interrupt: { attempted: false, interrupted: false }, options });
+        return null;
+      }
+      const latestTurnId = current?.turnId ?? indexed?.turnId;
+      const latestThreadId = current?.threadId ?? indexed?.threadId;
+      if (latestTurnId && latestThreadId) {
+        return { turnId: latestTurnId, threadId: latestThreadId };
+      }
+      const brokered = current?.transport === "broker" || indexed?.transport === "broker";
+      const startUnconfirmed = (current?.status === "running" || indexed?.status === "running") &&
+        (job.jobClass === "review" || brokered);
+      if (startUnconfirmed || current?.turnCompletionConfirmed === false) {
+        emitCancelPending({ pending: true, reason: "turn-not-interrupted", interruptAttempted: false, status: current?.status, survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
+        process.exitCode = 1;
+        return null;
+      }
+      finishCancel({ workspaceRoot, job, existing, pid, identity, interrupt: { attempted: false, interrupted: false }, options });
+      return null;
+    });
+    if (!refreshedTurn) return;
+    ({ threadId, turnId } = refreshedTurn);
+  }
 
   const interrupt = direct
     ? { attempted: false, interrupted: false, transport: "direct", detail: "direct transport: the kill stops the worker's own app-server" }
@@ -76,25 +106,6 @@ export async function handleCancel(argv) {
     turnEnded = interrupt.interrupted && interrupt.transport === "broker" && isWorkerTerminalRecord(stored);
     pid = null;
     identity = null;
-  }
-  if (!direct && !turnId && (job.jobClass === "review" || job.jobClass === "task")) {
-    return withStateLock(workspaceRoot, () => {
-      const current = readStoredJob(workspaceRoot, job.id);
-      // A starting worker can have sent its RPC before receiving a turn ID.
-      // Stopping that worker alone cannot confirm the shared turn stopped.
-      const startUnconfirmed = current?.status === "running" &&
-        (job.jobClass === "review" || current.phase === "starting" || current.transport === "broker");
-      if (startUnconfirmed || current?.turnCompletionConfirmed === false) {
-        emitCancelPending({ pending: true, reason: "turn-not-interrupted", interruptAttempted: interrupt.attempted, status: current.status, survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
-        process.exitCode = 1;
-        return;
-      }
-      if (isTerminalRecord(current)) {
-        pid = null;
-        identity = null;
-      }
-      finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded, options });
-    });
   }
   // win32: the broker read, the kill and the record write share one state lock.
   // A broker saves its starting record under the same lock before it spawns, so

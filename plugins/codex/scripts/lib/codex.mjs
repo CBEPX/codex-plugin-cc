@@ -1473,7 +1473,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       );
       ownedThread = Boolean(owned);
       await restoreOwnedThread(client, cwd, options.resumeThreadId, owned);
-      emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
+      emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting", { transport: client.transport });
       response = await resumeThread(client, options.resumeThreadId, cwd, {
         config: options.config,
         approvalPolicy: options.approvalPolicy,

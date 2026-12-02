@@ -512,6 +512,7 @@ for (const queued of [true, false]) {
       assert.equal(fs.existsSync(resolveJobRequestFile(repo, job.id)), false, diag);
       assert.equal(fs.existsSync(marker), false, diag);
     } else {
+      assert.equal(job.transport, "broker", diag);
       assert.equal(payload.cancellationPending, true, diag);
       assert.equal(payload.reason, "turn-not-interrupted", diag);
       assert.equal(readJobRecord(repo, job.id).status, "running", diag);
@@ -519,6 +520,36 @@ for (const queued of [true, false]) {
     }
   });
 }
+
+test("cancel stops a cold resume while its direct turn start is pending", { skip: IS_WIN, timeout: 35000 }, async (t) => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  const env = buildEnv(binDir);
+  installFakeCodex(binDir);
+  const seed = run(process.execPath, [SCRIPT, "task", "--json", "seed"], { cwd: repo, env, timeout: 15000 });
+  assert.equal(seed.status, 0, seed.stderr);
+
+  installFakeCodex(binDir, "turn-start-silent");
+  t.after(() => run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) }));
+  const launch = run(process.execPath, [SCRIPT, "task", "--resume-last", "--background", "--json", "resume"], { cwd: repo, env });
+  assert.equal(launch.status, 0, launch.stderr);
+  const { jobId } = JSON.parse(launch.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  await waitFor(() => fs.existsSync(path.join(binDir, "turn-start-pending")), { timeoutMs: 15000 });
+  const pending = readJobRecord(repo, jobId);
+  assert.equal(pending.status, "running", jobDiagnostics(repo, jobId));
+  assert.ok(!pending.turnId, jobDiagnostics(repo, jobId));
+
+  const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env, timeout: 10000 });
+  const diag = `${cancel.stdout}\n${cancel.stderr}\n${jobDiagnostics(repo, jobId)}`;
+  assert.equal(cancel.status, 0, diag);
+  assert.equal(pending.transport, "direct", diag);
+  const payload = JSON.parse(cancel.stdout);
+  assert.equal(payload.status, "cancelled", diag);
+  assert.equal(payload.turnInterruptAttempted, false, diag);
+  assert.equal(readJobRecord(repo, jobId).status, "cancelled", diag);
+  await waitFor(() => !isAlive(pending.pid));
+});
 
 test("cancel preserves a completed task result", () => {
   const repo = seededRepo();
