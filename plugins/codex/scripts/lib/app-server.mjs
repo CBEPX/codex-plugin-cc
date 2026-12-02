@@ -360,34 +360,32 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   async closeOnce() {
     this.closed = true;
 
-    const timers = [];
-    if (this.proc && this.proc.exitCode === null && this.proc.signalCode === null) {
-      this.proc.stdin.end();
-      timers.push(setTimeout(() => this.terminateChild("SIGTERM"), CLOSE_TERM_MS));
-      timers.push(setTimeout(() => this.terminateChild("SIGKILL"), CLOSE_KILL_MS));
+    const child = this.proc;
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) {
+      return { exited: true };
     }
 
-    let deadlineTimer = null;
+    // A JSONL error closes the protocol while the child can still be running.
+    let onExit;
+    let deadlineTimer;
+    const exitedOrDeadline = new Promise((resolve) => {
+      onExit = resolve;
+      child.once("exit", onExit);
+      deadlineTimer = setTimeout(resolve, CLOSE_DEADLINE_MS);
+    });
+    const timers = [
+      setTimeout(() => this.terminateChild("SIGTERM"), CLOSE_TERM_MS),
+      setTimeout(() => this.terminateChild("SIGKILL"), CLOSE_KILL_MS),
+      deadlineTimer
+    ];
     try {
-      await Promise.race([
-        this.exitPromise,
-        new Promise((resolve) => {
-          deadlineTimer = setTimeout(resolve, CLOSE_DEADLINE_MS);
-        })
-      ]);
+      child.stdin.end();
+      await exitedOrDeadline;
     } finally {
-      for (const timer of timers) {
-        clearTimeout(timer);
-      }
-      if (deadlineTimer) {
-        clearTimeout(deadlineTimer);
-      }
+      child.off("exit", onExit);
+      for (const timer of timers) clearTimeout(timer);
     }
-    // What close() saw, not what it asked for: `exitPromise` also settles on a
-    // spawn 'error' or a JSONL parse error while the child is still running.
-    // No proc: nothing to observe; never reaches a record (the catch path
-    // discards the close result).
-    return { exited: !this.proc || this.proc.exitCode !== null || this.proc.signalCode !== null };
+    return { exited: child.exitCode !== null || child.signalCode !== null };
   }
 
   sendMessage(message) {

@@ -76,6 +76,29 @@ test("a shell job group leader cannot signal its group as a detached worker", { 
   assert.equal(result.status, 0, result.stderr);
 });
 
+test("Linux detached ownership uses the caller's own procfs record across PID namespaces", { skip: IS_WIN }, () => {
+  const script = `
+    import fs from "node:fs";
+    import { terminateOwnPosixGroup } from ${JSON.stringify(PROCESS_MJS_URL)};
+    Object.defineProperty(process, "platform", { value: "linux" });
+    const numericPid = process.pid;
+    const namespacePid = numericPid + 100000;
+    const readFileSync = fs.readFileSync;
+    fs.readFileSync = (file, options) => {
+      if (file === \`/proc/\${numericPid}/stat\`) return \`\${numericPid} (foreign) S 1 \${numericPid} \${numericPid}\`;
+      if (file === "/proc/self/stat") return \`\${namespacePid} (caller) S 1 11 11\`;
+      return readFileSync(file, options);
+    };
+    const signals = [];
+    process.kill = (pid, signal) => signals.push([pid, signal]);
+    terminateOwnPosixGroup((sendTerm) => sendTerm?.());
+    process.stdout.write(JSON.stringify(signals));
+  `;
+  const result = run(process.execPath, ["--input-type=module", "-e", script]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), []);
+});
+
 test("a detached worker escalates when recording the TERM acknowledgement fails", { skip: IS_WIN }, async () => {
   const output = path.join(makeTempDir(), "signals.json");
   const script = `
@@ -84,7 +107,10 @@ test("a detached worker escalates when recording the TERM acknowledgement fails"
     const signals = [];
     process.kill = (pid, signal) => signals.push([pid, signal]);
     try {
-      terminateOwnPosixGroup(() => { throw new Error("cannot record acknowledgement"); });
+      terminateOwnPosixGroup((sendTerm) => {
+        sendTerm();
+        throw new Error("cannot record acknowledgement");
+      });
     } catch (error) {
       if (error.message !== "cannot record acknowledgement") throw error;
     }

@@ -7,9 +7,11 @@ import { getProcessIdentities, getProcessIdentity, isPidAlive, isPosixWorkerGone
 
 import {
   nowIso,
+  readJobFile,
   readStoredJob,
   removeJobPidFile,
   removeJobRequestFile,
+  resolveJobFile,
   resolveJobLogFile,
   resolveJobPid,
   STATE_LOCK_TIMEOUT_CODE,
@@ -434,22 +436,29 @@ function reconcileDirectCancelLocked(workspaceRoot, stored) {
 // it never prolongs that worker's lifetime after its runner has returned.
 export function watchDirectWorkerCancel(workspaceRoot, jobId) {
   if (process.platform === "win32") return null;
-  return setInterval(() => {
-    let current;
+  const jobFile = resolveJobFile(workspaceRoot, jobId);
+  const readRequest = () => {
     try {
-      current = readStoredJob(workspaceRoot, jobId);
+      const stored = readJobFile(jobFile);
+      return stored?.pid === process.pid && isActiveJobStatus(stored.status) &&
+        stored.transport === "direct" && stored.directCancelState === "requested" ? stored : null;
     } catch {
       // An unreadable record gives the worker no cancellation request to act on.
-      return;
+      return null;
     }
-    if (current?.pid !== process.pid || current.transport !== "direct" || current.directCancelState !== "requested") return;
-
-    terminateOwnPosixGroup(() => withStateLock(workspaceRoot, () => {
-      const stored = readStoredJob(workspaceRoot, jobId);
-      if (stored?.pid === process.pid && stored.transport === "direct" && stored.directCancelState === "requested") {
+  };
+  return setInterval(() => {
+    if (!readRequest()) return;
+    try {
+      terminateOwnPosixGroup((sendTerm) => withStateLock(workspaceRoot, () => {
+        const stored = readRequest();
+        if (!stored) return;
+        sendTerm();
         writeJobFile(workspaceRoot, jobId, { ...stored, directCancelState: "signalled" });
-      }
-    }));
+      }, { waitMs: 100 }));
+    } catch (error) {
+      if (error?.code !== STATE_LOCK_TIMEOUT_CODE) throw error;
+    }
   }, 250).unref();
 }
 

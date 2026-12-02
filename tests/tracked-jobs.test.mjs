@@ -3,6 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { makeTempDir, run } from "./helpers.mjs";
@@ -43,9 +44,12 @@ function spawnDeadPid() {
 
 test.beforeEach(() => resetWin32ProbeMemo());
 
-test("a stale reaper snapshot preserves an acknowledged direct cancellation for retry", () => {
+test("a stale reaper snapshot preserves an acknowledged direct cancellation for retry", { skip: process.platform === "win32" }, async (t) => {
   const workspace = makeTempDir();
-  const job = { id: "job-stale-direct-cancel", status: "running", transport: "direct", background: true };
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  const exited = once(child, "exit");
+  t.after(async () => { child.kill(); await exited; });
+  const job = { id: "job-stale-direct-cancel", status: "running", transport: "direct", background: true, pid: child.pid };
   seedJob(workspace, job);
   const stale = listJobs(workspace)[0];
   writeJobFile(workspace, job.id, { ...job, directCancelState: "signalled" });
@@ -53,6 +57,44 @@ test("a stale reaper snapshot preserves an acknowledged direct cancellation for 
   assert.equal(markJobDead(workspace, stale, "worker exited").status, "running");
   assert.equal(readJobFile(resolveJobFile(workspace, job.id)).directCancelState, "signalled");
   assert.equal(listJobs(workspace)[0].status, "running");
+});
+
+test("the direct worker sends no signal before acquiring the state lock", { skip: process.platform === "win32" }, async () => {
+  const workspace = makeTempDir();
+  const output = path.join(workspace, "signals.json");
+  const stateUrl = new URL("./state.mjs", TRACKED_JOBS_URL).href;
+  const script = `
+    import fs from "node:fs";
+    import { watchDirectWorkerCancel } from ${JSON.stringify(TRACKED_JOBS_URL)};
+    import { STATE_LOCK_TIMEOUT_CODE, writeJobFile } from ${JSON.stringify(stateUrl)};
+    const workspace = ${JSON.stringify(workspace)};
+    const job = { id: "job-locked-direct-cancel", status: "running", background: true, transport: "direct", pid: process.pid, directCancelState: "requested" };
+    writeJobFile(workspace, job.id, job);
+    const mkdirSync = fs.mkdirSync;
+    const signals = [];
+    let attempts = 0;
+    fs.mkdirSync = (dir, options) => {
+      if (String(dir).endsWith("state.lock.d")) {
+        attempts++;
+        throw Object.assign(new Error("state lock unavailable"), { code: STATE_LOCK_TIMEOUT_CODE });
+      }
+      return mkdirSync(dir, options);
+    };
+    process.kill = (pid, signal) => signals.push([pid, signal]);
+    process.on("uncaughtException", (error) => {
+      if (error.code !== STATE_LOCK_TIMEOUT_CODE) throw error;
+    });
+    const watcher = watchDirectWorkerCancel(workspace, job.id);
+    setTimeout(() => {
+      clearInterval(watcher);
+      fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({ signals, attempts }));
+    }, 750);
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { detached: true, stdio: "ignore" });
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+  const result = JSON.parse(fs.readFileSync(output, "utf8"));
+  assert.ok(result.attempts > 0);
+  assert.deepEqual(result.signals, []);
 });
 
 test("the direct cancellation watcher retries a transient job-file read failure", { skip: process.platform === "win32" }, () => {

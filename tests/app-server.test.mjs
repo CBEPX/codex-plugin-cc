@@ -161,6 +161,24 @@ test("close() bounds an app-server that ignores SIGTERM", { timeout: 8000, skip:
   assert.deepEqual(closed, { exited: true }, "a killed child's exit is observed");
 });
 
+test("close() still kills an app-server after malformed JSON closes the protocol", { timeout: 8000, skip: IS_WIN }, async (t) => {
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const client = await CodexAppServerClient.connect(binDir, {
+    disableBroker: true,
+    env: buildEnv(binDir, { FAKE_CODEX_IGNORE_SIGTERM: "1" })
+  });
+  t.after(() => client.proc.kill("SIGKILL"));
+
+  client.handleChunk("{malformed-json}\n");
+  await client.exitPromise;
+  assert.ok(client.exitError);
+  assert.equal(client.proc.exitCode, null, "the process outlived its protocol");
+
+  assert.deepEqual(await client.close(), { exited: true });
+  assert.equal(client.proc.signalCode, "SIGKILL");
+});
+
 // The bound only ever applied to the first call: a second one took the "already
 // closed" branch and awaited the raw process-exit promise with no deadline at
 // all. The turn timeout always closes twice — `failTurnOnTimeout` closes the

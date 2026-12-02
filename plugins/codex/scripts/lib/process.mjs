@@ -687,11 +687,12 @@ export function terminateRecordedProcess(pid, options = {}) {
 function linuxProcessGroup(pid) {
   try {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const processId = stat.slice(0, stat.indexOf(" "));
     const [state, , groupId, sessionId] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    if (!state || !/^\d+$/.test(groupId ?? "") || !/^\d+$/.test(sessionId ?? "")) {
+    if (!state || !/^[1-9]\d*$/.test(processId) || !/^\d+$/.test(groupId ?? "") || !/^\d+$/.test(sessionId ?? "")) {
       throw new Error("Cannot read the process group from /proc.");
     }
-    return { state, groupId: Number(groupId), sessionId: Number(sessionId) };
+    return { pid: Number(processId), state, groupId: Number(groupId), sessionId: Number(sessionId) };
   } catch (error) {
     if (error?.code === "ENOENT" || error?.code === "ESRCH") {
       return null;
@@ -770,8 +771,9 @@ function isDetachedPosixLeader() {
   const pid = process.pid;
   if (process.platform === "linux") {
     try {
-      const owner = linuxProcessGroup(pid);
-      return owner?.groupId === pid && owner.sessionId === pid;
+      // The procfs mount may use a different PID namespace than process.pid.
+      const owner = linuxProcessGroup("self");
+      return owner !== null && owner.pid === owner.groupId && owner.pid === owner.sessionId;
     } catch {
       return false;
     }
@@ -784,21 +786,26 @@ function isDetachedPosixLeader() {
 
 // Only a detached group leader may do this. That leader cannot leave its own
 // group while alive, and kill(0, ...) selects its current group in the kernel.
-export function terminateOwnPosixGroup(acknowledge) {
+export function terminateOwnPosixGroup(dispatch) {
   if (process.platform === "win32" || !isDetachedPosixLeader()) return;
 
   const ignoreTerm = () => {};
   process.on("SIGTERM", ignoreTerm);
+  let termSent = false;
   try {
-    process.kill(0, "SIGTERM");
-    try {
-      acknowledge();
-    } finally {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
-      process.kill(0, "SIGKILL");
-    }
+    dispatch(() => {
+      process.kill(0, "SIGTERM");
+      termSent = true;
+    });
   } finally {
-    process.off("SIGTERM", ignoreTerm);
+    try {
+      if (termSent) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+        process.kill(0, "SIGKILL");
+      }
+    } finally {
+      process.off("SIGTERM", ignoreTerm);
+    }
   }
 }
 
