@@ -3,8 +3,8 @@ import process from "node:process";
 import { maybePrintCommandHelp, outputCommandResult, parseCommandInput, resolveCommandCwd } from "../lib/cli.mjs";
 import { interruptAppServerTurn, TURN_INTERRUPT_ACK_MS } from "../lib/codex.mjs";
 import { isTerminalRecord } from "../lib/job-status.mjs";
-import { isPidAlive, terminateOwnedPosixGroup, terminateRecordedProcess, workerCommandLine } from "../lib/process.mjs";
-import { listJobs, nowIso, readStoredJob, resolveJobPid, upsertJob, withStateLock } from "../lib/state.mjs";
+import { isPidAlive, terminateRecordedProcess, workerCommandLine } from "../lib/process.mjs";
+import { listJobs, nowIso, readStoredJob, resolveJobPid, withStateLock, writeJobFile } from "../lib/state.mjs";
 import {
   brokerExclusion,
   brokerPresence,
@@ -14,7 +14,7 @@ import {
   isWorkerTerminalRecord,
   resolveCancelableJob
 } from "../lib/job-control.mjs";
-import { appendLogLine } from "../lib/tracked-jobs.mjs";
+import { appendLogLine, reconcileDirectCancel } from "../lib/tracked-jobs.mjs";
 import { emitCancelPending, renderCancelReport } from "../lib/render.mjs";
 
 export async function handleCancel(argv) {
@@ -42,9 +42,22 @@ export async function handleCancel(argv) {
     const turnId = current?.turnId ?? job.turnId ?? null;
     const { pid, identity } = resolveJobPid(workspaceRoot, job);
     const noInterrupt = { attempted: false, interrupted: false };
+    if (process.platform !== "win32" && job.background === true &&
+      (indexed?.transport === "direct" || (current?.transport === "direct" && indexed?.transport !== "broker"))) {
+      const direct = { job, existing, pid, identity, interrupt: noInterrupt };
+      if (isTerminalRecord(current)) return { ...direct, directDecision: { stored: current } };
+      // A partial publication is insufficient to route to either the direct
+      // worker or the shared broker. The worker can only accept its own job.
+      if (!pid || current?.pid !== pid || current.transport !== "direct" || indexed?.transport !== "direct") {
+        return { ...direct, directDecision: { pending: true, reason: "identity-unavailable" } };
+      }
+      if (!current.directCancelState) {
+        writeJobFile(workspaceRoot, job.id, { ...current, directCancelState: "requested" });
+      }
+      return { ...direct, requestDirect: true };
+    }
     if (current?.transport === "direct" && indexed?.transport === "direct") {
-      const ownedGroup = process.platform !== "win32" && job.background === true;
-      finishCancel({ workspaceRoot, job, existing, pid, identity, interrupt: noInterrupt, ownedGroup, options });
+      finishCancel({ workspaceRoot, job, existing, pid, identity, interrupt: noInterrupt, options });
       return null;
     }
 
@@ -69,6 +82,11 @@ export async function handleCancel(argv) {
     return { job, existing, threadId, turnId };
   });
   if (!route) return;
+  if (route.requestDirect || route.directDecision) {
+    const directDecision = route.directDecision ?? await waitForDirectCancel(workspaceRoot, route.job.id);
+    finishCancel({ ...route, workspaceRoot, directDecision, options });
+    return;
+  }
   const { job, existing, threadId, turnId } = route;
 
   const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
@@ -134,20 +152,16 @@ async function waitForTerminalRecord(workspaceRoot, jobId, timeoutMs) {
 
 const WIN32_CANCEL_KILL_MS = 4000;
 
-function stopDirectGroup(workspaceRoot, jobId, pid, identity) {
-  const stored = readStoredJob(workspaceRoot, jobId);
-  if (isTerminalRecord(stored)) {
-    return { pending: false, causedByCancel: false };
+const DIRECT_CANCEL_WAIT_MS = 2500;
+
+async function waitForDirectCancel(workspaceRoot, jobId) {
+  const deadline = performance.now() + DIRECT_CANCEL_WAIT_MS;
+  for (;;) {
+    const stored = reconcileDirectCancel(workspaceRoot, jobId, Math.max(0, Math.min(250, deadline - performance.now())));
+    if (stored) return { stored };
+    if (performance.now() >= deadline) return { pending: true, reason: "unverified", survivors: [] };
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  const indexed = listJobs(workspaceRoot).find(({ id }) => id === jobId);
-  if (stored?.transport !== "direct" || indexed?.transport !== "direct" || indexed.pid !== pid || (indexed.pidIdentity ?? null) !== identity) {
-    return { pending: true, reason: "identity-unavailable", survivors: [] };
-  }
-  const previous = Array.isArray(indexed.directCancelMembers) ? indexed.directCancelMembers : null;
-  const decision = terminateOwnedPosixGroup(pid, identity, previous, (members) => {
-    upsertJob(workspaceRoot, { id: jobId, directCancelMembers: members });
-  }, workerCommandLine(jobId));
-  return { ...decision, causedByCancel: !decision.pending };
 }
 
 function stopWorker(workspaceRoot, jobId, pid, identity) {
@@ -168,20 +182,33 @@ function stopWorker(workspaceRoot, jobId, pid, identity) {
   };
 }
 
-function finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded = false, ownedGroup = false, options }) {
-  const decision = ownedGroup
-    ? { ...stopDirectGroup(workspaceRoot, job.id, pid, identity), directGroup: true, interruptAttempted: false }
+function finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded = false, directDecision, options }) {
+  const decision = directDecision
+    ? { ...directDecision, directGroup: true, interruptAttempted: false }
     : stopWorker(workspaceRoot, job.id, pid, identity);
   if (decision.pending) {
     emitCancelPending(decision, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
     process.exitCode = 1;
     return;
   }
+  if (directDecision) {
+    const stored = directDecision.stored;
+    if (stored.directCancelState === "unconfirmed") process.exitCode = 1;
+    outputCommandResult({
+      jobId: job.id,
+      title: job.title,
+      status: stored.status,
+      cancellationPending: false,
+      turnInterruptAttempted: false,
+      turnInterrupted: false,
+      workerLeftRunning: null
+    }, stored.status === "cancelled" ? renderCancelReport(stored) : `Job ${job.id} finished as ${stored.status}.\n`, options.json);
+    return;
+  }
   const leftRunning = decision.leftRunning ?? null;
   const completedAt = nowIso();
   const nextJob = {
     ...job,
-    ...(ownedGroup ? { directCancelMembers: null } : {}),
     status: "cancelled",
     phase: "cancelled",
     pid: null,

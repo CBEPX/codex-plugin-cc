@@ -43,17 +43,39 @@ function spawnDeadPid() {
 
 test.beforeEach(() => resetWin32ProbeMemo());
 
-test("a stale reaper snapshot keeps ownership that cancel saved while it was checking the worker", () => {
+test("a stale reaper snapshot preserves an acknowledged direct cancellation for retry", () => {
   const workspace = makeTempDir();
   const job = { id: "job-stale-direct-cancel", status: "running", transport: "direct", background: true };
   seedJob(workspace, job);
   const stale = listJobs(workspace)[0];
-  const directCancelMembers = [{ pid: 12345, identity: "fixture" }];
-  upsertJob(workspace, { id: job.id, directCancelMembers });
+  writeJobFile(workspace, job.id, { ...job, directCancelState: "signalled" });
 
   assert.equal(markJobDead(workspace, stale, "worker exited").status, "running");
-  assert.deepEqual(listJobs(workspace)[0].directCancelMembers, directCancelMembers);
-  assert.equal(readJobFile(resolveJobFile(workspace, job.id)).status, "running");
+  assert.equal(readJobFile(resolveJobFile(workspace, job.id)).directCancelState, "signalled");
+  assert.equal(listJobs(workspace)[0].status, "running");
+});
+
+test("the direct cancellation watcher retries a transient job-file read failure", { skip: process.platform === "win32" }, () => {
+  const workspace = makeTempDir();
+  const job = { id: "job-watcher-read-failure", status: "running", background: true };
+  seedJob(workspace, job);
+  const script = `
+    import fs from "node:fs";
+    import { watchDirectWorkerCancel } from ${JSON.stringify(TRACKED_JOBS_URL)};
+    const readFileSync = fs.readFileSync;
+    let attempts = 0;
+    fs.readFileSync = (file, options) => {
+      if (file === ${JSON.stringify(resolveJobFile(workspace, job.id))} && ++attempts === 1) {
+        throw Object.assign(new Error("job file temporarily unavailable"), { code: "ENOENT" });
+      }
+      return readFileSync(file, options);
+    };
+    const watcher = watchDirectWorkerCancel(${JSON.stringify(workspace)}, ${JSON.stringify(job.id)});
+    setTimeout(() => { clearInterval(watcher); process.stdout.write(String(attempts)); }, 900);
+  `;
+  const result = run(process.execPath, ["--input-type=module", "-e", script]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(Number(result.stdout) >= 2, result.stdout);
 });
 
 test("reapDeadJobs marks a running job with a dead pid as failed", () => {

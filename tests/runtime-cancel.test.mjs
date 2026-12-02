@@ -584,7 +584,18 @@ for (const [mode, args, behavior, immune] of [
       upsertJob(repo, { id: jobId, pidIdentity: undefined });
     }
 
-    const nodeArgs = [];
+    const forbiddenSignal = path.join(binDir, "cancel-attempted-signal");
+    const noSignals = path.join(binDir, "cancel-no-signals.mjs");
+    fs.writeFileSync(noSignals, `import fs from "node:fs";
+import process from "node:process";
+const kill = process.kill;
+process.kill = (pid, signal) => {
+  if (signal === 0) return kill(pid, signal);
+  fs.writeFileSync(${JSON.stringify(forbiddenSignal)}, JSON.stringify({ pid, signal }));
+  throw Object.assign(new Error("cancel CLI tried to signal a process"), { code: "EPERM" });
+};
+`);
+    const nodeArgs = ["--import", noSignals];
     if (mode.endsWith("stale transport snapshot")) {
       const preload = path.join(binDir, "stale-index.mjs");
       fs.writeFileSync(preload, `import fs from "node:fs";
@@ -609,6 +620,7 @@ syncBuiltinESMExports();
     const diag = `${cancel.stdout}
 ${cancel.stderr}
 ${jobDiagnostics(repo, jobId)}`;
+    assert.equal(fs.existsSync(forbiddenSignal) ? fs.readFileSync(forbiddenSignal, "utf8") : null, null, diag);
     assert.equal(cancel.status, 0, diag);
     assert.equal(pending.transport, "direct", diag);
     const payload = JSON.parse(cancel.stdout);
@@ -641,14 +653,13 @@ test("retry confirms a direct cancellation when the first exit check was unavail
   });
   const appServerPid = await waitFor(() => fs.existsSync(marker) && Number(fs.readFileSync(marker, "utf8")));
   const workerPid = readJobRecord(repo, jobId).pid;
-  // Leave ownership checks and the signal intact, then fail only the exit probe.
+  // The cancel process cannot observe group exit, but its worker can still stop the group.
   const preload = path.join(binDir, "fail-exit-probe.mjs");
   fs.writeFileSync(preload, `import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 const spawnSync = childProcess.spawnSync;
-let groupScans = 0;
 childProcess.spawnSync = (file, args, options) => {
-  if (file === "/bin/ps" && args.join(" ") === "-ax -o pid=,pgid=,stat=" && ++groupScans > 1) {
+  if (file === "/bin/ps" && args.join(" ") === "-ax -o pid=,pgid=,stat=") {
     return { status: 1, signal: null, stdout: "", stderr: "" };
   }
   return spawnSync(file, args, options);
@@ -662,11 +673,12 @@ ${jobDiagnostics(repo, jobId)}`;
   assert.equal(pending.status, 1, diag);
   assert.equal(JSON.parse(pending.stdout).cancellationPending, true, diag);
   await waitFor(() => !isAlive(workerPid) || /<defunct>/.test(processCommandLine(workerPid) ?? ""));
-  assert.equal(isAlive(appServerPid), true, diag);
+  await waitFor(() => !isAlive(appServerPid) || /<defunct>/.test(processCommandLine(appServerPid) ?? ""));
+  assert.equal(readJobRecord(repo, jobId).directCancelState, "signalled", diag);
   assert.equal(fs.existsSync(resolveJobPidFile(repo, jobId)), true, diag);
   const status = run(process.execPath, [SCRIPT, "status", jobId, "--json"], { cwd: repo, env });
   assert.equal(status.status, 0, status.stderr);
-  assert.equal(JSON.parse(status.stdout).job.status, "running", diag);
+  assert.equal(JSON.parse(status.stdout).job.status, "cancelled", diag);
   const retried = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env, timeout: 10000 });
   assert.equal(retried.status, 0, `${retried.stdout}
 ${retried.stderr}
@@ -674,8 +686,58 @@ ${jobDiagnostics(repo, jobId)}`);
   assert.equal(JSON.parse(retried.stdout).status, "cancelled");
   assert.ok(!isAlive(appServerPid) || /<defunct>/.test(processCommandLine(appServerPid) ?? ""));
   assert.equal(fs.existsSync(resolveJobPidFile(repo, jobId)), false);
-  assert.equal(readJobRecord(repo, jobId).directCancelMembers, null);
-  assert.equal(readStateIndex(repo).jobs.find(({ id }) => id === jobId).directCancelMembers, null);
+  assert.equal(readJobRecord(repo, jobId).directCancelState, "confirmed");
+});
+
+test("a dead direct worker without an acknowledgement is failed after its group is empty", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const exited = run(process.execPath, ["-e", ""]);
+  assert.equal(exited.status, 0);
+  const job = {
+    id: "task-unacknowledged-direct-cancel",
+    workspaceRoot: repo,
+    jobClass: "task",
+    status: "running",
+    phase: "starting",
+    transport: "direct",
+    background: true,
+    pid: exited.pid
+  };
+  writeJobFile(repo, job.id, { ...job, directCancelState: "requested" });
+  upsertJob(repo, job);
+
+  const result = run(process.execPath, [SCRIPT, "status", job.id, "--json"], { cwd: repo, timeout: 10000 });
+  const diag = `${result.stdout}\n${result.stderr}\n${jobDiagnostics(repo, job.id)}`;
+  assert.equal(result.status, 0, diag);
+  assert.equal(JSON.parse(result.stdout).job.status, "failed", diag);
+  assert.match(readJobRecord(repo, job.id).errorMessage, /did not acknowledge cancellation/, diag);
+});
+
+test("a reused direct worker PID with an empty original group is failed without signalling it", { skip: IS_WIN }, async (t) => {
+  const repo = seededRepo();
+  const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  t.after(() => unrelated.kill());
+  const job = {
+    id: "task-reused-direct-cancel",
+    workspaceRoot: repo,
+    jobClass: "task",
+    status: "running",
+    phase: "starting",
+    transport: "direct",
+    background: true,
+    pid: unrelated.pid,
+    pidIdentity: "earlier-worker-identity"
+  };
+  assert.ok(getProcessIdentity(unrelated.pid));
+  writeJobFile(repo, job.id, { ...job, directCancelState: "requested" });
+  upsertJob(repo, job);
+
+  const result = run(process.execPath, [SCRIPT, "status", job.id, "--json"], { cwd: repo, timeout: 10000 });
+  const diag = `${result.stdout}\n${result.stderr}\n${jobDiagnostics(repo, job.id)}`;
+  assert.equal(result.status, 0, diag);
+  assert.equal(JSON.parse(result.stdout).job.status, "failed", diag);
+  assert.match(readJobRecord(repo, job.id).errorMessage, /did not acknowledge cancellation/, diag);
+  assert.equal(isAlive(unrelated.pid), true, diag);
 });
 
 test("cancel preserves a completed task result", () => {

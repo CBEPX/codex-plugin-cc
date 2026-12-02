@@ -683,16 +683,15 @@ export function terminateRecordedProcess(pid, options = {}) {
   return { ...(outcome && typeof outcome === "object" ? outcome : { attempted: true, delivered: true }), reason };
 }
 
-// A detached worker leads its own POSIX process group. A snapshot of its
-// live members lets a later cancel prove ownership even after the leader dies.
+// Inspect a POSIX group without signalling any of its recorded PIDs.
 function linuxProcessGroup(pid) {
   try {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-    const [state, , groupId] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    if (!state || !/^\d+$/.test(groupId ?? "")) {
+    const [state, , groupId, sessionId] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (!state || !/^\d+$/.test(groupId ?? "") || !/^\d+$/.test(sessionId ?? "")) {
       throw new Error("Cannot read the process group from /proc.");
     }
-    return { state, groupId: Number(groupId) };
+    return { state, groupId: Number(groupId), sessionId: Number(sessionId) };
   } catch (error) {
     if (error?.code === "ENOENT" || error?.code === "ESRCH") {
       return null;
@@ -722,7 +721,7 @@ function liveLinuxGroupMembers(groupId) {
   }
 }
 
-function livePosixGroupMembers(groupId) {
+export function livePosixGroupMembers(groupId) {
   const result = runCommand("/bin/ps", ["-ax", "-o", "pid=,pgid=,stat="], {
     timeoutMs: 500,
     env: { ...process.env, LC_ALL: "C" }
@@ -746,99 +745,61 @@ function livePosixGroupMembers(groupId) {
   return members;
 }
 
-function stillInPosixGroup(pid, groupId) {
-  const command = runCommand("/bin/ps", ["-o", "pgid=", "-p", String(pid)], { timeoutMs: 200 });
-  if (process.platform === "linux" && command.error?.code === "ENOENT") {
+export function isPosixWorkerGone(pid, expectedIdentity) {
+  if (isPidAlive(pid) === false) return true;
+  if (expectedIdentity) {
+    const identity = getProcessIdentity(pid, {
+      timeoutMs: 200,
+      runCommandImpl: (_command, args, options) => runCommand("/bin/ps", args, options)
+    });
+    if (identity && identity !== expectedIdentity) return true;
+  }
+  if (process.platform === "linux") {
     try {
-      return linuxProcessGroup(pid)?.groupId === groupId;
+      const record = linuxProcessGroup(pid);
+      return !record || /^[ZX]/.test(record.state);
     } catch {
       return false;
     }
   }
-  return !command.error && command.status === 0 && Number(command.stdout.trim()) === groupId;
+  const command = runCommand("/bin/ps", ["-o", "stat=", "-p", String(pid)], { timeoutMs: 200 });
+  return !command.error && command.status === 0 && /^[ZX]/.test(command.stdout.trim());
 }
 
-export function terminateOwnedPosixGroup(groupId, rootIdentity, previous, saveOwnership, legacyWorkerMatch) {
-  const pending = (reason, survivors = []) => ({
-    pending: true,
-    reason,
-    survivors: survivors.map((pid) => ({ pid }))
-  });
-  if (!Number.isInteger(groupId) || groupId <= 1 || groupId === process.pid) {
-    return pending("identity-unavailable");
-  }
-
-  const trustedPs = (_command, args, options) => runCommand("/bin/ps", args, options);
-  const lookup = (pid, timeoutMs) => getProcessIdentity(pid, {
-    timeoutMs,
-    runCommandImpl: trustedPs
-  });
-  if (!rootIdentity && !previous) {
-    const identity = lookup(groupId, 200);
-    const commandLine = processCommandLine(groupId, { timeoutMs: 200, runCommandImpl: trustedPs });
-    if (!identity || !commandLine || !legacyWorkerMatch.test(commandLine)) {
-      return pending("identity-unavailable");
-    }
-    rootIdentity = identity;
-  }
-  const root = { pid: groupId, identity: rootIdentity };
-  const pause = new Int32Array(new SharedArrayBuffer(4));
-  // A transient probe failure does not establish that the group is empty.
-  const scan = () => livePosixGroupMembers(groupId) ?? livePosixGroupMembers(groupId);
-  let ownership = previous;
-  let members = scan();
-  for (const [signal, graceMs] of /** @type {const} */ ([["SIGTERM", 150], ["SIGKILL", 500]])) {
-    if (!members) {
-      return pending("unverified");
-    }
-    if (members.length === 0) {
-      return ownership ? { pending: false } : pending("process-missing");
-    }
-
-    const probeDeadline = Date.now() + 600;
-    const identified = members.map((pid) => ({
-      pid,
-      identity: lookup(pid, Math.min(200, probeDeadline - Date.now()))
-    }));
-    // A surviving member anchors the original group after the worker exits. The
-    // group stays allocated while that member belongs to it.
-    const anchor = [root, ...(ownership ?? [])].find((entry) => entry?.identity && identified.some(
-      ({ pid, identity }) => pid === entry.pid && identity === entry.identity
-    ));
-    if (!anchor) {
-      return pending("identity-mismatch", members);
-    }
-
-    // Save proof before the signal so a retry can verify any survivors.
-    ownership = identified.filter(({ identity }) => identity);
-    saveOwnership(ownership);
-    if (!stillInPosixGroup(anchor.pid, groupId) || lookup(anchor.pid, 200) !== anchor.identity) {
-      return pending("identity-mismatch", members);
-    }
+function isDetachedPosixLeader() {
+  const pid = process.pid;
+  if (process.platform === "linux") {
     try {
-      process.kill(-groupId, signal);
-    } catch (error) {
-      if (error?.code !== "ESRCH") {
-        return pending("kill-failed", members);
-      }
-    }
-
-    const deadline = Date.now() + graceMs;
-    for (;;) {
-      members = scan();
-      if (!members) {
-        return pending("unverified");
-      }
-      if (members.length === 0) {
-        return { pending: false };
-      }
-      if (Date.now() >= deadline) {
-        break;
-      }
-      Atomics.wait(pause, 0, 0, 25);
+      const owner = linuxProcessGroup(pid);
+      return owner?.groupId === pid && owner.sessionId === pid;
+    } catch {
+      return false;
     }
   }
-  return pending("kill-failed", members);
+  const command = runCommand("/bin/ps", ["-o", "pgid=,stat=", "-p", String(pid)], { timeoutMs: 200 });
+  if (command.error || command.status !== 0) return false;
+  const [group, status] = command.stdout.trim().split(/\s+/);
+  return Number(group) === pid && status?.includes("s");
+}
+
+// Only a detached group leader may do this. That leader cannot leave its own
+// group while alive, and kill(0, ...) selects its current group in the kernel.
+export function terminateOwnPosixGroup(acknowledge) {
+  if (process.platform === "win32" || !isDetachedPosixLeader()) return;
+
+  const ignoreTerm = () => {};
+  process.on("SIGTERM", ignoreTerm);
+  try {
+    process.kill(0, "SIGTERM");
+    try {
+      acknowledge();
+    } finally {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+      process.kill(0, "SIGKILL");
+    }
+  } finally {
+    process.off("SIGTERM", ignoreTerm);
+  }
 }
 
 // True when the PID is running, false when it is provably gone (ESRCH), null

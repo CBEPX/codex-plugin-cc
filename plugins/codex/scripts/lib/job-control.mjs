@@ -286,7 +286,9 @@ export function resolveCancelableJob(cwd, reference, options = {}) {
   const activeJobs = jobs.filter((job) => isActiveJobStatus(job.status));
 
   if (reference) {
-    const selected = matchJobReference(activeJobs, reference);
+    const selected = matchJobReference(activeJobs, reference, undefined, { optional: true }) ?? jobs.find((job) =>
+      job.id === reference && job.status === "cancelled" && readStoredJob(workspaceRoot, job.id)?.directCancelState === "confirmed"
+    );
     if (!selected) {
       throw new Error(`No active job found for "${reference}".`);
     }
@@ -360,8 +362,7 @@ export function commitCancel(workspaceRoot, job, nextJob, existing, { leftRunnin
       pidIdentity: null,
       requestFile: null,
       errorMessage: nextJob.errorMessage,
-      completedAt: nextJob.completedAt,
-      ...(nextJob.directCancelMembers === null ? { directCancelMembers: null } : {})
+      completedAt: nextJob.completedAt
     });
     return null;
   });

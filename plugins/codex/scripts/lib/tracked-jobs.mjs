@@ -3,16 +3,16 @@ import process from "node:process";
 
 import { archiveFinishedJob, ownedArchiveFields, rememberArchivableTask, retryPendingArchive } from "./thread-archive.mjs";
 import { isActiveJobStatus, isTerminalRecord } from "./job-status.mjs";
-import { getProcessIdentities, getProcessIdentity, isPidAlive, processCommandLine } from "./process.mjs";
+import { getProcessIdentities, getProcessIdentity, isPidAlive, isPosixWorkerGone, livePosixGroupMembers, processCommandLine, terminateOwnPosixGroup } from "./process.mjs";
 
 import {
-  listJobs,
   nowIso,
   readStoredJob,
   removeJobPidFile,
   removeJobRequestFile,
   resolveJobLogFile,
   resolveJobPid,
+  STATE_LOCK_TIMEOUT_CODE,
   upsertJob,
   withStateLock,
   writeJobFile
@@ -350,53 +350,107 @@ function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
     });
     return base;
   }
-  // The reader may have loaded the index before cancel recorded ownership.
-  // Recheck under the same lock that cancel uses before declaring the job dead.
-  if (stored?.transport === "direct") {
-    const pending = listJobs(workspaceRoot).find((job) =>
-      job.id === jobSummary.id && job.transport === "direct" && Array.isArray(job.directCancelMembers)
-    );
-    if (pending) {
-      return pending;
-    }
+  if (hasPendingDirectCancel(stored)) {
+    return reconcileDirectCancelLocked(workspaceRoot, stored) ?? jobSummary;
   }
+  return writeStoppedJobLocked(workspaceRoot, base, "failed", errorMessage);
+}
+
+function writeStoppedJobLocked(workspaceRoot, base, status, errorMessage) {
   const completedAt = nowIso();
   let requestFile = null;
   try {
-    removeJobRequestFile(workspaceRoot, jobSummary.id);
+    removeJobRequestFile(workspaceRoot, base.id);
   } catch {
     // Keep the path for later cleanup and persist the original failure.
     requestFile = base.requestFile ?? null;
-    process.stderr.write(`[codex] Could not remove the private request for ${jobSummary.id}.\n`);
+    process.stderr.write(`[codex] Could not remove the private request for ${base.id}.\n`);
   }
   const record = {
     ...base,
-    status: "failed",
-    phase: "failed",
+    status,
+    phase: status,
     errorMessage,
     pid: null,
     pidIdentity: null,
     requestFile,
     completedAt,
+    ...(status === "cancelled" ? { cancelledAt: completedAt } : {}),
     // Keep updatedAt current so the reaped job sorts newest-first in the same
     // read that recorded it — otherwise a stale updatedAt can page it out of
     // the first /codex:status report.
     updatedAt: completedAt
   };
-  writeJobFile(workspaceRoot, jobSummary.id, record);
+  writeJobFile(workspaceRoot, base.id, record);
   upsertJob(workspaceRoot, {
-    id: jobSummary.id,
-    status: "failed",
-    phase: "failed",
+    id: base.id,
+    status,
+    phase: status,
     pid: null,
     pidIdentity: null,
     requestFile,
     errorMessage,
     completedAt
   });
-  removeJobPidFile(workspaceRoot, jobSummary.id);
-  appendLogLine(base.logFile ?? null, `Marked failed: ${errorMessage}`);
+  removeJobPidFile(workspaceRoot, base.id);
+  appendLogLine(base.logFile ?? null, status === "cancelled" ? errorMessage : `Marked failed: ${errorMessage}`);
   return record;
+}
+
+function hasPendingDirectCancel(stored) {
+  return process.platform !== "win32" && stored?.transport === "direct" &&
+    (stored.directCancelState === "requested" || stored.directCancelState === "signalled");
+}
+
+// Both status and cancel use the same locked terminal transition. Only an
+// acknowledgement from the worker plus a complete group scan proves cancel.
+export function reconcileDirectCancel(workspaceRoot, jobId, lockWaitMs = undefined) {
+  try {
+    return withStateLock(workspaceRoot, () => {
+      const stored = readStoredJob(workspaceRoot, jobId);
+      if (isTerminalRecord(stored)) return stored;
+      return hasPendingDirectCancel(stored) ? reconcileDirectCancelLocked(workspaceRoot, stored) : null;
+    }, { waitMs: lockWaitMs });
+  } catch (error) {
+    if (error?.code === STATE_LOCK_TIMEOUT_CODE) return null;
+    throw error;
+  }
+}
+
+function reconcileDirectCancelLocked(workspaceRoot, stored) {
+  const pid = stored.pid;
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  const acknowledged = stored.directCancelState === "signalled";
+  if (livePosixGroupMembers(pid)?.length !== 0) return null;
+  if (!acknowledged && !isPosixWorkerGone(pid, stored.pidIdentity)) return null;
+
+  const base = { ...stored, directCancelState: acknowledged ? "confirmed" : "unconfirmed" };
+  return acknowledged
+    ? writeStoppedJobLocked(workspaceRoot, base, "cancelled", "Cancelled by user.")
+    : writeStoppedJobLocked(workspaceRoot, base, "failed", `${DEAD_WORKER_MESSAGE} (did not acknowledge cancellation)`);
+}
+
+// Only the background worker polls its own record. Keep the timer unref'ed so
+// it never prolongs that worker's lifetime after its runner has returned.
+export function watchDirectWorkerCancel(workspaceRoot, jobId) {
+  if (process.platform === "win32") return null;
+  return setInterval(() => {
+    let current;
+    try {
+      current = readStoredJob(workspaceRoot, jobId);
+    } catch {
+      // An unreadable record gives the worker no cancellation request to act on.
+      return;
+    }
+    if (current?.pid !== process.pid || current.transport !== "direct" || current.directCancelState !== "requested") return;
+
+    terminateOwnPosixGroup(() => withStateLock(workspaceRoot, () => {
+      const stored = readStoredJob(workspaceRoot, jobId);
+      if (stored?.pid === process.pid && stored.transport === "direct" && stored.directCancelState === "requested") {
+        writeJobFile(workspaceRoot, jobId, { ...stored, directCancelState: "signalled" });
+      }
+    }));
+  }, 250).unref();
 }
 
 export const DEAD_WORKER_MESSAGE = "worker exited before completing";
@@ -543,10 +597,8 @@ export function reapDeadJobs(workspaceRoot, jobs, options = {}) {
       // into the index rather than failing the job.
       return markJobDead(workspaceRoot, job, DEAD_WORKER_MESSAGE, waitFor());
     }
-    // A previous direct cancel may already have stopped the worker. Keep the
-    // recorded group ownership until cancel can verify the remaining members.
-    if (job.transport === "direct" && Array.isArray(job.directCancelMembers) && stored?.transport === "direct") {
-      return job;
+    if (hasPendingDirectCancel(stored)) {
+      return reconcileDirectCancel(workspaceRoot, job.id, waitFor()) ?? job;
     }
     // The queued record carries no pid of its own — the parent records it in an
     // atomic sidecar instead of rewriting the worker's job file.

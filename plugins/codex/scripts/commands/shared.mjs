@@ -32,7 +32,8 @@ import {
   createProgressReporter,
   markJobDead,
   registerWorkerCrashGuard,
-  runTrackedJob
+  runTrackedJob,
+  watchDirectWorkerCancel
 } from "../lib/tracked-jobs.mjs";
 import { resultNextStep } from "../lib/read-views.mjs";
 import { renderStoredJobResult } from "../lib/render.mjs";
@@ -357,17 +358,22 @@ export async function handleTaskWorker(argv, runners) {
   }
   const runner = storedJob.jobClass === "review" ? runners.review : runners.task;
 
-  await runTrackedJob(
-    {
-      ...storedJob,
-      workspaceRoot,
-      logFile
-    },
-    () =>
-      runner({
-        ...request,
-        onProgress: progress
-      }),
-    { logFile }
-  );
+  const directCancelWatcher = watchDirectWorkerCancel(workspaceRoot, jobId);
+  try {
+    await runTrackedJob(
+      {
+        ...storedJob,
+        workspaceRoot,
+        logFile
+      },
+      () =>
+        runner({
+          ...request,
+          onProgress: progress
+        }),
+      { logFile }
+    );
+  } finally {
+    clearInterval(directCancelWatcher);
+  }
 }

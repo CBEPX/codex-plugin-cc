@@ -23,7 +23,7 @@ import {
   runCommand,
   runPowerShell,
   systemRoot,
-  terminateOwnedPosixGroup,
+  livePosixGroupMembers,
   terminateProcessTree,
   terminateRecordedProcess,
   workerCommandLine
@@ -39,7 +39,7 @@ const PS_UNDER = "D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const existsPs = (p) => p === PS_UNDER;
 const psBase = { env: { SystemRoot: "D:\\Win" }, timeoutMs: 1000, existsSyncImpl: existsPs };
 
-test("Linux confirms the exit of an owned process group without procps", { skip: process.platform !== "linux" }, async () => {
+test("Linux observes a detached process group without procps", { skip: process.platform !== "linux" }, async () => {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
   const originalSpawnSync = childProcess.spawnSync;
   try {
@@ -50,14 +50,49 @@ test("Linux confirms the exit of an owned process group without procps", { skip:
       : originalSpawnSync(command, args, options);
     syncBuiltinESMExports();
 
-    const decision = terminateOwnedPosixGroup(child.pid, getProcessIdentity(child.pid), null, () => {}, /unused/);
-    assert.deepEqual(decision, { pending: false });
+    assert.deepEqual(livePosixGroupMembers(child.pid), [child.pid]);
+    child.kill();
     await exited;
+    assert.deepEqual(livePosixGroupMembers(child.pid), []);
   } finally {
     childProcess.spawnSync = originalSpawnSync;
     syncBuiltinESMExports();
     child.kill("SIGKILL");
   }
+});
+
+test("a shell job group leader cannot signal its group as a detached worker", { skip: IS_WIN }, () => {
+  const script = `
+    import assert from "node:assert/strict";
+    import { execFileSync } from "node:child_process";
+    import { terminateOwnPosixGroup } from ${JSON.stringify(PROCESS_MJS_URL)};
+    const [pgid, status] = execFileSync("/bin/ps", ["-o", "pgid=,stat=", "-p", String(process.pid)], { encoding: "utf8" }).trim().split(/\\s+/);
+    assert.equal(Number(pgid), process.pid);
+    assert.doesNotMatch(status, /s/);
+    process.kill = (pid, signal) => assert.fail(\`unexpected signal \${signal} to \${pid}\`);
+    terminateOwnPosixGroup(() => assert.fail("unexpected acknowledgement"));
+  `;
+  const result = run("/bin/bash", ["-c", 'set -m; "$@" & worker=$!; wait "$worker"', "shell-job", process.execPath, "--input-type=module", "-e", script]);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test("a detached worker escalates when recording the TERM acknowledgement fails", { skip: IS_WIN }, async () => {
+  const output = path.join(makeTempDir(), "signals.json");
+  const script = `
+    import fs from "node:fs";
+    import { terminateOwnPosixGroup } from ${JSON.stringify(PROCESS_MJS_URL)};
+    const signals = [];
+    process.kill = (pid, signal) => signals.push([pid, signal]);
+    try {
+      terminateOwnPosixGroup(() => { throw new Error("cannot record acknowledgement"); });
+    } catch (error) {
+      if (error.message !== "cannot record acknowledgement") throw error;
+    }
+    fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify(signals));
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { detached: true, stdio: "ignore" });
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(output, "utf8")), [[0, "SIGTERM"], [0, "SIGKILL"]]);
 });
 
 test("terminateProcessTree uses taskkill on Windows", () => {
