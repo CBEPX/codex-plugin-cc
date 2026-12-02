@@ -847,6 +847,7 @@ test("task --resume-last cold-resumes without a thread/resume model override", (
   // Codex restoring the thread's persisted model/provider/effort.
   assert.equal(fakeState.lastThreadResume.model, undefined);
   assert.equal(fakeState.lastThreadResume.config, null);
+  assert.equal(fakeState.lastThreadResume.threadId, freshTurn.threadId);
   assert.equal(fakeState.appServerStarts, freshState.appServerStarts + 3, "config probe, cold resume, and separate archive client");
   assert.equal(fakeState.lastTurnStart.prompt, "again");
   assert.equal(fakeState.lastTurnStart.model, freshTurn.model);

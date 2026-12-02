@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.2 — 2026-12-02
+
+### Tests
+
+- Process identity tests use fixture PIDs that cannot match the test runner's PID.
+- The Sol cold-resume regression checks that the original thread and configured model also appear in the resumed turn.
+
 ## 1.5.1 — 2026-12-01
 
 ### Added
