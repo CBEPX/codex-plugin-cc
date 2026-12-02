@@ -3,9 +3,10 @@ import process from "node:process";
 
 import { archiveFinishedJob, ownedArchiveFields, rememberArchivableTask, retryPendingArchive } from "./thread-archive.mjs";
 import { isActiveJobStatus, isTerminalRecord } from "./job-status.mjs";
-import { getLinuxPidNamespaceIdentity, getProcessIdentities, getProcessIdentity, isPidAlive, isPosixWorkerGone, livePosixGroupMembers, processCommandLine, terminateOwnPosixGroup } from "./process.mjs";
+import { getLinuxPidNamespaceIdentity, getProcessIdentities, getProcessIdentity, isPidAlive, isPosixGroupGone, isPosixWorkerGone, linuxProcfsMatchesPidNamespace, livePosixGroupMembers, processCommandLine, terminateOwnPosixGroup } from "./process.mjs";
 
 import {
+  listJobs,
   nowIso,
   readJobFile,
   readStoredJob,
@@ -419,7 +420,9 @@ export function directCancelRefusal(stored) {
 }
 
 function retainUnverifiedDirectWorker(stored, indexed) {
-  return process.platform !== "win32" && (stored?.background === true || indexed.background === true) &&
+  if (!stored || process.platform === "win32") return false;
+  if ("workerPidNamespace" in stored) return directCancelRefusal(stored) !== null;
+  return process.platform === "linux" && (stored.background === true || indexed.background === true) &&
     (indexed.transport === "direct" || (stored?.transport === "direct" && indexed.transport !== "broker")) &&
     directCancelRefusal(stored) !== null;
 }
@@ -445,6 +448,8 @@ function reconcileDirectCancelLocked(workspaceRoot, stored) {
   if (!Number.isInteger(pid) || pid <= 1) return null;
   const acknowledged = stored.directCancelState === "signalled";
   if (livePosixGroupMembers(pid)?.length !== 0) return null;
+  // The process table is a snapshot. The kernel must also report the group gone.
+  if (!isPosixGroupGone(pid)) return null;
   if (!acknowledged && !isPosixWorkerGone(pid, stored.pidIdentity)) return null;
 
   const base = { ...stored, directCancelState: acknowledged ? "confirmed" : "unconfirmed" };
@@ -474,6 +479,10 @@ export function watchDirectWorkerCancel(workspaceRoot, jobId) {
       terminateOwnPosixGroup((sendTerm) => withStateLock(workspaceRoot, () => {
         const stored = readRequest();
         if (!stored || directCancelRefusal(stored)) return;
+        const indexed = listJobs(workspaceRoot).find((job) => job.id === jobId);
+        if (indexed?.transport !== "direct" || indexed.background !== true || !isActiveJobStatus(indexed.status) ||
+          indexed.pid !== stored.pid || indexed.directCancelCapable !== true ||
+          indexed.workerPidNamespace !== stored.workerPidNamespace) return;
         sendTerm();
         writeJobFile(workspaceRoot, jobId, { ...stored, directCancelState: "signalled" });
       }, { waitMs: 100 }));
@@ -631,6 +640,7 @@ export function reapDeadJobs(workspaceRoot, jobs, options = {}) {
       return reconcileDirectCancel(workspaceRoot, job.id, waitFor()) ?? job;
     }
     if (retainUnverifiedDirectWorker(stored, job)) return job;
+    if (process.platform === "linux" && !linuxProcfsMatchesPidNamespace()) return job;
     // The queued record carries no pid of its own — the parent records it in an
     // atomic sidecar instead of rewriting the worker's job file.
     const { pid, identity } = resolveJobPid(workspaceRoot, job);

@@ -42,10 +42,13 @@ export async function handleCancel(argv) {
     const turnId = current?.turnId ?? job.turnId ?? null;
     const { pid, identity } = resolveJobPid(workspaceRoot, job);
     const noInterrupt = { attempted: false, interrupted: false };
-    if (process.platform !== "win32" && job.background === true &&
+    if (process.platform !== "win32" &&
       (indexed?.transport === "direct" || (current?.transport === "direct" && indexed?.transport !== "broker"))) {
       const direct = { job, existing, pid, identity, interrupt: noInterrupt };
       if (isTerminalRecord(current)) return { ...direct, directDecision: { stored: current } };
+      if (job.background !== true && current?.background !== true) {
+        return { ...direct, directDecision: { pending: true, reason: "foreground-direct-worker" } };
+      }
       // A partial publication is insufficient to route to either the direct
       // worker or the shared broker. The worker can only accept its own job.
       if (!pid || current?.pid !== pid || current.transport !== "direct" || indexed?.transport !== "direct") {

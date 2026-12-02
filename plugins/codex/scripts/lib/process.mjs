@@ -724,7 +724,7 @@ function liveLinuxGroupMembers(groupId) {
 }
 
 export function getLinuxPidNamespaceIdentity() {
-  if (process.platform !== "linux") return null;
+  if (process.platform !== "linux" || !linuxProcfsMatchesPidNamespace()) return null;
   try {
     const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     const { dev, ino } = fs.statSync("/proc/self/ns/pid", { bigint: true });
@@ -735,17 +735,20 @@ export function getLinuxPidNamespaceIdentity() {
   }
 }
 
+export function linuxProcfsMatchesPidNamespace() {
+  try {
+    const status = fs.readFileSync("/proc/self/status", "utf8");
+    const local = /^NSpid:[ \t]+([1-9]\d*)[ \t]*$/m.exec(status);
+    return Number(local?.[1]) === process.pid;
+  } catch {
+    return false;
+  }
+}
+
 export function livePosixGroupMembers(groupId) {
   if (process.platform === "linux") {
     // The scan sees IDs in the procfs mount's namespace.
-    try {
-      const status = fs.readFileSync("/proc/self/status", "utf8");
-      const local = /^NSpid:[ \t]+([1-9]\d*)[ \t]*$/m.exec(status);
-      if (Number(local?.[1]) !== process.pid) return null;
-    } catch {
-      return null;
-    }
-    return liveLinuxGroupMembers(groupId);
+    return linuxProcfsMatchesPidNamespace() ? liveLinuxGroupMembers(groupId) : null;
   }
   const result = runCommand("/bin/ps", ["-ax", "-o", "pid=,pgid=,stat="], {
     timeoutMs: 500,
@@ -765,6 +768,16 @@ export function livePosixGroupMembers(groupId) {
     }
   }
   return members;
+}
+
+export function isPosixGroupGone(groupId) {
+  if (process.platform === "win32" || !Number.isInteger(groupId) || groupId <= 1) return false;
+  try {
+    process.kill(-groupId, 0);
+    return false;
+  } catch (error) {
+    return error?.code === "ESRCH";
+  }
 }
 
 export function isPosixWorkerGone(pid, expectedIdentity) {

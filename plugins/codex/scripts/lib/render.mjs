@@ -536,6 +536,8 @@ export function renderCancelPending(decision, pid, jobId) {
   const rootGone = survivors.length > 0 && decision.rootAlive === false;
   const tail = decision.reason === "legacy-direct-worker"
     ? "Finish the job from the session or plugin version that started it."
+    : decision.reason === "foreground-direct-worker"
+    ? "Use Ctrl-C in the foreground session that started the job."
     : decision.reason === "worker-namespace-unverified"
     ? "Retry cancel from the worker's host and PID namespace."
     : decision.directGroup

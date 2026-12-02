@@ -795,17 +795,70 @@ test("a mismatched Linux PID namespace preserves direct cancellation state", { s
   assert.equal(status.status, 0, status.stderr);
   assert.equal(JSON.parse(status.stdout).job.status, "running", status.stdout);
   assert.equal(readJobRecord(repo, job.id).directCancelState, "signalled");
+
+  const starting = { ...job, transport: null };
+  writeJobFile(repo, job.id, starting);
+  upsertJob(repo, starting);
+  const beforeTransport = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
+  assert.equal(beforeTransport.status, 0, beforeTransport.stderr);
+  assert.equal(JSON.parse(beforeTransport.stdout).job.status, "running", beforeTransport.stdout);
 });
 
 test("a legacy direct worker tells the caller to finish it in the old session", { skip: IS_WIN }, () => {
   const repo = seededRepo();
-  const job = { id: "task-legacy-direct-cancel", status: "running", transport: "direct", background: true, pid: 2147483647 };
+  const job = {
+    id: "task-legacy-direct-cancel", status: "running", transport: "direct", background: true,
+    pid: process.pid, pidIdentity: getProcessIdentity(process.pid)
+  };
   writeJobFile(repo, job.id, job);
   upsertJob(repo, job);
   const result = run(process.execPath, [SCRIPT, "cancel", job.id], { cwd: repo });
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stdout, /session or plugin version that started it/);
   assert.equal(readJobRecord(repo, job.id).status, "running");
+});
+
+test("cancel leaves an active foreground direct job to its own session", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const job = {
+    id: "task-foreground-direct-cancel", status: "running", transport: "direct",
+    pid: process.pid, pidIdentity: getProcessIdentity(process.pid)
+  };
+  writeJobFile(repo, job.id, job);
+  upsertJob(repo, job);
+  const preload = path.join(makeTempDir(), "no-foreground-signals.mjs");
+  fs.writeFileSync(preload, `const kill = process.kill;
+    process.kill = (pid, signal) => {
+      if (signal !== 0) throw new Error("unexpected signal");
+      return kill(pid, signal);
+    };
+  `);
+  const result = run(process.execPath, ["--import", preload, SCRIPT, "cancel", job.id], { cwd: repo });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /Ctrl-C/);
+  assert.equal(readJobRecord(repo, job.id).status, "running");
+});
+
+test("an empty group scan stays pending when the kernel still sees the group", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const job = {
+    id: "task-group-still-present", status: "running", transport: "direct", background: true,
+    pid: 2147483647, directCancelCapable: true, directCancelState: "signalled",
+    ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {})
+  };
+  writeJobFile(repo, job.id, job);
+  upsertJob(repo, job);
+  const preload = path.join(makeTempDir(), "kernel-group-exists.mjs");
+  fs.writeFileSync(preload, `const kill = process.kill;
+    process.kill = (pid, signal) => {
+      if (signal !== 0) throw new Error("unexpected signal");
+      return pid === -2147483647 ? true : kill(pid, signal);
+    };
+  `);
+  const result = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).job.status, "running", result.stdout);
+  assert.equal(readJobRecord(repo, job.id).directCancelState, "signalled");
 });
 
 test("cancel preserves a completed task result", () => {

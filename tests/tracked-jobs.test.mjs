@@ -64,48 +64,52 @@ test("a stale reaper snapshot preserves an acknowledged direct cancellation for 
   assert.equal(listJobs(workspace)[0].status, "running");
 });
 
-test("the direct worker sends no signal before acquiring the state lock", { skip: process.platform === "win32" }, async () => {
-  const workspace = makeTempDir();
-  const output = path.join(workspace, "signals.json");
-  const stateUrl = new URL("./state.mjs", TRACKED_JOBS_URL).href;
-  const script = `
-    import fs from "node:fs";
-    import { watchDirectWorkerCancel } from ${JSON.stringify(TRACKED_JOBS_URL)};
-    import { STATE_LOCK_TIMEOUT_CODE, writeJobFile } from ${JSON.stringify(stateUrl)};
-    import { getLinuxPidNamespaceIdentity } from ${JSON.stringify(new URL("./process.mjs", TRACKED_JOBS_URL).href)};
-    const workspace = ${JSON.stringify(workspace)};
-    const job = {
-      id: "job-locked-direct-cancel", status: "running", background: true, transport: "direct", pid: process.pid,
-      directCancelCapable: true, ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {}),
-      directCancelState: "requested"
-    };
-    writeJobFile(workspace, job.id, job);
-    const mkdirSync = fs.mkdirSync;
-    const signals = [];
-    let attempts = 0;
-    fs.mkdirSync = (dir, options) => {
-      if (String(dir).endsWith("state.lock.d")) {
-        attempts++;
-        throw Object.assign(new Error("state lock unavailable"), { code: STATE_LOCK_TIMEOUT_CODE });
-      }
-      return mkdirSync(dir, options);
-    };
-    process.kill = (pid, signal) => signals.push([pid, signal]);
-    process.on("uncaughtException", (error) => {
-      if (error.code !== STATE_LOCK_TIMEOUT_CODE) throw error;
-    });
-    const watcher = watchDirectWorkerCancel(workspace, job.id);
-    setTimeout(() => {
-      clearInterval(watcher);
-      fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({ signals, attempts }));
-    }, 750);
-  `;
-  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { detached: true, stdio: "ignore" });
-  assert.deepEqual(await once(child, "exit"), [0, null]);
-  const result = JSON.parse(fs.readFileSync(output, "utf8"));
-  assert.ok(result.attempts > 0);
-  assert.deepEqual(result.signals, []);
-});
+for (const lockBlocked of [true, false]) {
+  const condition = lockBlocked ? "the state lock is unavailable" : "the index still records a brokered worker";
+  test(`the worker sends no signal when ${condition}`, { skip: process.platform === "win32" }, async () => {
+    const workspace = makeTempDir();
+    const output = path.join(workspace, "signals.json");
+    const stateUrl = new URL("./state.mjs", TRACKED_JOBS_URL).href;
+    const script = `
+      import fs from "node:fs";
+      import { watchDirectWorkerCancel } from ${JSON.stringify(TRACKED_JOBS_URL)};
+      import { STATE_LOCK_TIMEOUT_CODE, upsertJob, writeJobFile } from ${JSON.stringify(stateUrl)};
+      import { getLinuxPidNamespaceIdentity } from ${JSON.stringify(new URL("./process.mjs", TRACKED_JOBS_URL).href)};
+      const workspace = ${JSON.stringify(workspace)};
+      const job = {
+        id: "job-locked-direct-cancel", status: "running", background: true, transport: "direct", pid: process.pid,
+        directCancelCapable: true, ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {}),
+        directCancelState: "requested"
+      };
+      writeJobFile(workspace, job.id, job);
+      upsertJob(workspace, { ...job, transport: ${lockBlocked} ? "direct" : "broker" });
+      const mkdirSync = fs.mkdirSync;
+      const signals = [];
+      let attempts = 0;
+      fs.mkdirSync = (dir, options) => {
+        if (String(dir).endsWith("state.lock.d")) {
+          attempts++;
+          if (${lockBlocked}) throw Object.assign(new Error("state lock unavailable"), { code: STATE_LOCK_TIMEOUT_CODE });
+        }
+        return mkdirSync(dir, options);
+      };
+      process.kill = (pid, signal) => signals.push([pid, signal]);
+      process.on("uncaughtException", (error) => {
+        if (error.code !== STATE_LOCK_TIMEOUT_CODE) throw error;
+      });
+      const watcher = watchDirectWorkerCancel(workspace, job.id);
+      setTimeout(() => {
+        clearInterval(watcher);
+        fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({ signals, attempts }));
+      }, 750);
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { detached: true, stdio: "ignore" });
+    assert.deepEqual(await once(child, "exit"), [0, null]);
+    const result = JSON.parse(fs.readFileSync(output, "utf8"));
+    assert.ok(result.attempts > 0);
+    assert.deepEqual(result.signals, []);
+  });
+}
 
 test("the direct cancellation watcher retries a transient job-file read failure", { skip: process.platform === "win32" }, () => {
   const workspace = makeTempDir();
