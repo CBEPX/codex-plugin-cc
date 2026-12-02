@@ -53,7 +53,7 @@ export async function handleCancel(argv) {
       const currentDirect = current?.transport === "direct" && indexed?.transport === "direct";
       const latestTurnId = current?.turnId ?? indexed?.turnId;
       const latestThreadId = current?.threadId ?? indexed?.threadId;
-      if (!currentDirect && current?.turnCompletionConfirmed !== false && latestTurnId && latestThreadId) {
+      if (!currentDirect && latestTurnId && latestThreadId) {
         return { turnId: latestTurnId, threadId: latestThreadId };
       }
       // Older workers may dispatch before recording their transport.
