@@ -802,6 +802,34 @@ test("a mismatched Linux PID namespace preserves direct cancellation state", { s
   const beforeTransport = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
   assert.equal(beforeTransport.status, 0, beforeTransport.stderr);
   assert.equal(JSON.parse(beforeTransport.stdout).job.status, "running", beforeTransport.stdout);
+
+  fs.rmSync(resolveJobFile(repo, job.id));
+  const indexOnly = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
+  assert.equal(indexOnly.status, 0, indexOnly.stderr);
+  assert.equal(JSON.parse(indexOnly.stdout).job.status, "running", indexOnly.stdout);
+});
+
+test("an unverified Linux procfs mount does not block ordinary dead or abandoned queued job cleanup", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const preload = path.join(makeTempDir(), "unverified-linux-procfs.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+    Object.defineProperty(process, "platform", { value: "linux" });
+    const readFileSync = fs.readFileSync;
+    fs.readFileSync = (file, options) => file === "/proc/self/status"
+      ? "NSpid: 20 21\\n"
+      : readFileSync(file, options);
+  `);
+  const jobs = [
+    { id: "task-ordinary-dead", status: "running", transport: "direct", background: true, pid: 2147483647, workerPidNamespace: null },
+    { id: "task-abandoned-queued", status: "queued", createdAt: "2000-01-01T00:00:00.000Z" }
+  ];
+  for (const job of jobs) {
+    writeJobFile(repo, job.id, job);
+    upsertJob(repo, job);
+    const result = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).job.status, "failed", result.stdout);
+  }
 });
 
 test("a legacy direct worker tells the caller to finish it in the old session", { skip: IS_WIN }, () => {

@@ -192,6 +192,7 @@ function writeTerminalUnlessCancelled(workspaceRoot, jobId, logFile, write) {
 export async function runTrackedJob(job, runner, options = {}) {
   // Probed outside the lock: on win32 it is a PowerShell start.
   const pidIdentity = getProcessIdentity(process.pid);
+  const workerPidNamespace = options.directCancelCapable ? getLinuxPidNamespaceIdentity() : null;
   const runningRecord = {
     ...job,
     status: "running",
@@ -201,7 +202,7 @@ export async function runTrackedJob(job, runner, options = {}) {
     pidIdentity,
     ...(options.directCancelCapable && process.platform !== "win32" ? {
       directCancelCapable: true,
-      ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {})
+      ...(workerPidNamespace ? { workerPidNamespace } : {})
     } : {}),
     logFile: options.logFile ?? job.logFile ?? null
   };
@@ -360,7 +361,8 @@ function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
   if (hasPendingDirectCancel(stored)) {
     return reconcileDirectCancelLocked(workspaceRoot, stored) ?? jobSummary;
   }
-  if (retainUnverifiedDirectWorker(stored, jobSummary)) return jobSummary;
+  const indexed = listJobs(workspaceRoot).find((job) => job.id === jobSummary.id) ?? jobSummary;
+  if (hasUnverifiedWorkerNamespace(stored, indexed)) return indexed;
   return writeStoppedJobLocked(workspaceRoot, base, "failed", errorMessage);
 }
 
@@ -419,12 +421,9 @@ export function directCancelRefusal(stored) {
   return null;
 }
 
-function retainUnverifiedDirectWorker(stored, indexed) {
-  if (!stored || process.platform === "win32") return false;
-  if ("workerPidNamespace" in stored) return directCancelRefusal(stored) !== null;
-  return process.platform === "linux" && (stored.background === true || indexed.background === true) &&
-    (indexed.transport === "direct" || (stored?.transport === "direct" && indexed.transport !== "broker")) &&
-    directCancelRefusal(stored) !== null;
+function hasUnverifiedWorkerNamespace(stored, indexed) {
+  const recorded = stored?.workerPidNamespace ?? indexed.workerPidNamespace;
+  return Boolean(recorded) && recorded !== getLinuxPidNamespaceIdentity();
 }
 
 // Both status and cancel use the same locked terminal transition. Only an
@@ -639,14 +638,14 @@ export function reapDeadJobs(workspaceRoot, jobs, options = {}) {
     if (hasPendingDirectCancel(stored)) {
       return reconcileDirectCancel(workspaceRoot, job.id, waitFor()) ?? job;
     }
-    if (retainUnverifiedDirectWorker(stored, job)) return job;
-    if (process.platform === "linux" && !linuxProcfsMatchesPidNamespace()) return job;
+    if (hasUnverifiedWorkerNamespace(stored, job)) return job;
     // The queued record carries no pid of its own — the parent records it in an
     // atomic sidecar instead of rewriting the worker's job file.
     const { pid, identity } = resolveJobPid(workspaceRoot, job);
     if (isPidAlive(pid) === false || isQueuedWithoutWorker(job, pid)) {
       return markJobDead(workspaceRoot, job, DEAD_WORKER_MESSAGE, waitFor());
     }
+    if (pid && platform === "linux" && process.platform === "linux" && !linuxProcfsMatchesPidNamespace()) return job;
     // Alive is not enough: the pid may now belong to another process (#743).
     // A probe that fails or times out proves nothing, so the job is left alone.
     if (pid && identity) {

@@ -724,7 +724,7 @@ function liveLinuxGroupMembers(groupId) {
 }
 
 export function getLinuxPidNamespaceIdentity() {
-  if (process.platform !== "linux" || !linuxProcfsMatchesPidNamespace()) return null;
+  if (process.platform !== "linux") return null;
   try {
     const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     const { dev, ino } = fs.statSync("/proc/self/ns/pid", { bigint: true });
