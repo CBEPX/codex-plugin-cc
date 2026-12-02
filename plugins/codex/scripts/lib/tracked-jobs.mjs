@@ -6,6 +6,7 @@ import { isActiveJobStatus, isTerminalRecord } from "./job-status.mjs";
 import { getProcessIdentities, getProcessIdentity, isPidAlive, processCommandLine } from "./process.mjs";
 
 import {
+  listJobs,
   nowIso,
   readStoredJob,
   removeJobPidFile,
@@ -349,6 +350,16 @@ function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
     });
     return base;
   }
+  // The reader may have loaded the index before cancel recorded ownership.
+  // Recheck under the same lock that cancel uses before declaring the job dead.
+  if (stored?.transport === "direct") {
+    const pending = listJobs(workspaceRoot).find((job) =>
+      job.id === jobSummary.id && job.transport === "direct" && Array.isArray(job.directCancelMembers)
+    );
+    if (pending) {
+      return pending;
+    }
+  }
   const completedAt = nowIso();
   let requestFile = null;
   try {
@@ -534,7 +545,7 @@ export function reapDeadJobs(workspaceRoot, jobs, options = {}) {
     }
     // A previous direct cancel may already have stopped the worker. Keep the
     // recorded group ownership until cancel can verify the remaining members.
-    if (job.directCancelMembers && stored?.transport === "direct") {
+    if (job.transport === "direct" && Array.isArray(job.directCancelMembers) && stored?.transport === "direct") {
       return job;
     }
     // The queued record carries no pid of its own — the parent records it in an

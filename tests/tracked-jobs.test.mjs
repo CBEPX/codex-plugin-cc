@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { makeTempDir, run } from "./helpers.mjs";
 import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
-import { createJobProgressUpdater, reapDeadJobs, resetWin32ProbeMemo, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+import { createJobProgressUpdater, markJobDead, reapDeadJobs, resetWin32ProbeMemo, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 import {
   listJobs,
   readJobFile,
@@ -42,6 +42,19 @@ function spawnDeadPid() {
 }
 
 test.beforeEach(() => resetWin32ProbeMemo());
+
+test("a stale reaper snapshot keeps ownership that cancel saved while it was checking the worker", () => {
+  const workspace = makeTempDir();
+  const job = { id: "job-stale-direct-cancel", status: "running", transport: "direct", background: true };
+  seedJob(workspace, job);
+  const stale = listJobs(workspace)[0];
+  const directCancelMembers = [{ pid: 12345, identity: "fixture" }];
+  upsertJob(workspace, { id: job.id, directCancelMembers });
+
+  assert.equal(markJobDead(workspace, stale, "worker exited").status, "running");
+  assert.deepEqual(listJobs(workspace)[0].directCancelMembers, directCancelMembers);
+  assert.equal(readJobFile(resolveJobFile(workspace, job.id)).status, "running");
+});
 
 test("reapDeadJobs marks a running job with a dead pid as failed", () => {
   const workspace = makeTempDir();
