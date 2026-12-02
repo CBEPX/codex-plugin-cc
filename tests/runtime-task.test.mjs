@@ -827,14 +827,18 @@ test("task --resume-last cold-resumes without a thread/resume model override", (
   const binDir = makeTempDir();
   const statePath = path.join(binDir, "fake-codex-state.json");
   installFakeCodex(binDir);
+  const env = buildEnv(binDir, { FAKE_CODEX_DEFAULT_MODEL: "gpt-6.2-sol" });
 
-  const first = run(process.execPath, [SCRIPT, "task", "--model", "sol", "--effort", "high", "first"], { cwd: repo, env: buildEnv(binDir, { FAKE_CODEX_DEFAULT_MODEL: "gpt-6.2-sol" }) });
+  const first = run(process.execPath, [SCRIPT, "task", "--model", "sol", "--effort", "high", "first"], { cwd: repo, env });
   assert.equal(first.status, 0, first.stderr);
-  const startsAfterFirst = JSON.parse(fs.readFileSync(statePath, "utf8")).appServerStarts;
+  const freshState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const freshTurn = freshState.lastTurnStart;
+  assert.equal(freshTurn.model, "gpt-6.2-sol");
+  assert.ok(freshTurn.threadId, "fresh task must start a thread");
 
   const second = run(process.execPath, [SCRIPT, "task", "--resume-last", "--model", "sol", "--effort", "high", "again"], {
     cwd: repo,
-    env: buildEnv(binDir, { FAKE_CODEX_DEFAULT_MODEL: "gpt-6.2-sol" })
+    env
   });
   assert.equal(second.status, 0, second.stderr);
 
@@ -843,8 +847,11 @@ test("task --resume-last cold-resumes without a thread/resume model override", (
   // Codex restoring the thread's persisted model/provider/effort.
   assert.equal(fakeState.lastThreadResume.model, undefined);
   assert.equal(fakeState.lastThreadResume.config, null);
-  assert.equal(fakeState.appServerStarts, startsAfterFirst + 3, "config probe, cold resume, and separate archive client");
-  assert.equal(fakeState.lastTurnStart.model, "gpt-6.2-sol");
+  assert.equal(fakeState.lastThreadResume.threadId, freshTurn.threadId);
+  assert.equal(fakeState.appServerStarts, freshState.appServerStarts + 3, "config probe, cold resume, and separate archive client");
+  assert.equal(fakeState.lastTurnStart.prompt, "again");
+  assert.equal(fakeState.lastTurnStart.model, freshTurn.model);
+  assert.equal(fakeState.lastTurnStart.threadId, freshTurn.threadId);
   assert.equal(fakeState.lastTurnStart.effort, "high");
 });
 

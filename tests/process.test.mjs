@@ -30,6 +30,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TEST_ENV_URL = pathToFileURL(path.join(ROOT, "tests", "test-env.mjs")).href;
 const PROCESS_MJS_URL = pathToFileURL(path.join(ROOT, "plugins", "codex", "scripts", "lib", "process.mjs")).href;
 
+// Keep fixture PIDs distinct from process.pid. The self-identity cache also stores mocked probe results.
+const PROBE_PID = process.pid === 4242 ? 4243 : 4242;
 const PS_UNDER = "D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const existsPs = (p) => p === PS_UNDER;
 const psBase = { env: { SystemRoot: "D:\\Win" }, timeoutMs: 1000, existsSyncImpl: existsPs };
@@ -104,7 +106,7 @@ test("terminateProcessTree never signals the bare pid after the group kill fails
   assert.deepEqual([outcome.attempted, outcome.delivered, outcome.method, outcome.groupGone], [true, false, "process-group", true]);
 });
 
-const LINUX_STAT = (starttime) => `42 (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 ${starttime} 0 0 0`;
+const LINUX_STAT = (starttime, pid = PROBE_PID) => `${pid} (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 ${starttime} 0 0 0`;
 const groupEsrchKill = (calls) => (pid, signal) => {
   calls.push([pid, signal]);
   if (pid < 0) {
@@ -115,13 +117,13 @@ const groupEsrchKill = (calls) => (pid, signal) => {
 test("terminateRecordedProcess re-verifies the identity before signalling a pid that leads no group", () => {
   const calls = [];
   let reads = 0;
-  const outcome = terminateRecordedProcess(42, {
+  const outcome = terminateRecordedProcess(PROBE_PID, {
     identity: "linux:999",
     platform: "linux",
     readFileSyncImpl: () => { reads += 1; return LINUX_STAT(999); },
     killImpl: groupEsrchKill(calls)
   });
-  assert.deepEqual(calls, [[-42, "SIGTERM"], [42, "SIGTERM"]]);
+  assert.deepEqual(calls, [[-PROBE_PID, "SIGTERM"], [PROBE_PID, "SIGTERM"]]);
   assert.equal(reads, 2);
   assert.deepEqual([outcome.attempted, outcome.delivered, outcome.method, outcome.reason], [true, true, "process", "identity-match"]);
 });
@@ -129,13 +131,13 @@ test("terminateRecordedProcess re-verifies the identity before signalling a pid 
 test("terminateRecordedProcess refuses the bare pid when its identity changed after the group kill", () => {
   const calls = [];
   const stats = [LINUX_STAT(999), LINUX_STAT(1000)];
-  const outcome = terminateRecordedProcess(42, {
+  const outcome = terminateRecordedProcess(PROBE_PID, {
     identity: "linux:999",
     platform: "linux",
     readFileSyncImpl: () => stats.shift(),
     killImpl: groupEsrchKill(calls)
   });
-  assert.deepEqual(calls, [[-42, "SIGTERM"]]);
+  assert.deepEqual(calls, [[-PROBE_PID, "SIGTERM"]]);
   assert.deepEqual([outcome.attempted, outcome.delivered, outcome.reason], [true, false, "identity-mismatch"]);
 });
 
@@ -233,8 +235,8 @@ test("getProcessIdentity is stable for the same process and differs for another 
 });
 
 test("getProcessIdentity parses linux /proc stat and darwin ps output", () => {
-  assert.equal(getProcessIdentity(42, { platform: "linux", readFileSyncImpl: () => "42 (node (x)) S 1 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 123456 1 2 3" }), "linux:123456");
-  assert.equal(getProcessIdentity(42, { platform: "darwin", runCommandImpl: () => ({ status: 0, stdout: "Mon Sep 27 10:00:00 2026 node\n", stderr: "", error: null }) }), "darwin:Mon Sep 27 10:00:00 2026|node");
+  assert.equal(getProcessIdentity(PROBE_PID, { platform: "linux", readFileSyncImpl: () => `${PROBE_PID} (node (x)) S 1 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 123456 1 2 3` }), "linux:123456");
+  assert.equal(getProcessIdentity(PROBE_PID, { platform: "darwin", runCommandImpl: () => ({ status: 0, stdout: "Mon Sep 27 10:00:00 2026 node\n", stderr: "", error: null }) }), "darwin:Mon Sep 27 10:00:00 2026|node");
 });
 
 // `comm` on darwin is the executable path, which can hold spaces; and `lstart`
@@ -242,7 +244,7 @@ test("getProcessIdentity parses linux /proc stat and darwin ps output", () => {
 // under one locale and checked under another must not read as a different one.
 test("getProcessIdentity pins the darwin ps locale and keeps a comm path with spaces whole", () => {
   let seen = null;
-  const identity = getProcessIdentity(42, {
+  const identity = getProcessIdentity(PROBE_PID, {
     platform: "darwin",
     runCommandImpl: (command, args, options) => {
       seen = { command, args, options };
@@ -254,7 +256,7 @@ test("getProcessIdentity pins the darwin ps locale and keeps a comm path with sp
   assert.equal(seen.options.env.LC_ALL, "C");
   assert.equal(seen.options.env.TZ, "UTC");
   // A spent budget is not "no timeout": spawnSync reads 0 as unbounded.
-  assert.equal(getProcessIdentity(42, { platform: "darwin", timeoutMs: 0, runCommandImpl: () => assert.fail("must not probe") }), null);
+  assert.equal(getProcessIdentity(PROBE_PID, { platform: "darwin", timeoutMs: 0, runCommandImpl: () => assert.fail("must not probe") }), null);
 });
 
 test("runCommand reports a timed-out command as having no exit status", { skip: process.platform === "win32" }, () => {
@@ -278,7 +280,7 @@ test("runCommand clamps a fractional, zero or negative timeout to an integer >= 
 
 test("terminateRecordedProcess refuses on identity mismatch and without identity on win32", () => {
   let killed = false;
-  const mismatch = terminateRecordedProcess(4242, { identity: "linux:1", platform: "linux", readFileSyncImpl: () => "4242 (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 999 0 0 0", killImpl: () => { killed = true; } });
+  const mismatch = terminateRecordedProcess(PROBE_PID, { identity: "linux:1", platform: "linux", readFileSyncImpl: () => LINUX_STAT(999), killImpl: () => { killed = true; } });
   assert.equal(mismatch.attempted, false);
   assert.equal(mismatch.reason, "identity-mismatch");
   assert.equal(killed, false);
@@ -288,11 +290,11 @@ test("terminateRecordedProcess refuses on identity mismatch and without identity
 
 test("terminateRecordedProcess signals on a matching identity and refuses when it is unavailable", () => {
   const calls = [];
-  const stat = "4242 (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 999 0 0 0";
-  const ok = terminateRecordedProcess(4242, { identity: "linux:999", platform: "linux", readFileSyncImpl: () => stat, killImpl: (pid, sig) => calls.push([pid, sig]) });
+  const stat = LINUX_STAT(999);
+  const ok = terminateRecordedProcess(PROBE_PID, { identity: "linux:999", platform: "linux", readFileSyncImpl: () => stat, killImpl: (pid, sig) => calls.push([pid, sig]) });
   assert.deepEqual([ok.attempted, ok.reason], [true, "identity-match"]);
-  assert.deepEqual(calls, [[-4242, "SIGTERM"]]);
-  const gone = terminateRecordedProcess(4242, { identity: "linux:999", platform: "linux", readFileSyncImpl: () => { throw new Error("ENOENT"); }, killImpl: () => calls.push("must not") });
+  assert.deepEqual(calls, [[-PROBE_PID, "SIGTERM"]]);
+  const gone = terminateRecordedProcess(PROBE_PID, { identity: "linux:999", platform: "linux", readFileSyncImpl: () => { throw new Error("ENOENT"); }, killImpl: () => calls.push("must not") });
   assert.deepEqual([gone.attempted, gone.reason], [false, "identity-unavailable"]);
   assert.equal(terminateRecordedProcess(Number.NaN).reason, "no-pid");
   assert.equal(calls.length, 1);
@@ -538,7 +540,7 @@ test("getProcessIdentities on win32 probes every pid in one PowerShell run and p
   assert.equal(map.size, 3);
   // A single probe asks for one pid and gets one row back.
   resetWindowsIdentityCircuit();
-  assert.equal(getProcessIdentity(4242, { ...options, runCommandImpl: () => ({ status: 0, stdout: "ID 4242 133700000000000000\r\n", stderr: "", error: null }) }), "win32:133700000000000000");
+  assert.equal(getProcessIdentity(PROBE_PID, { ...options, runCommandImpl: () => ({ status: 0, stdout: `ID ${PROBE_PID} 133700000000000000\r\n`, stderr: "", error: null }) }), "win32:133700000000000000");
 });
 
 test("getProcessIdentities rejects the whole answer on a foreign line, a duplicate pid or an unrequested pid", () => {
@@ -568,25 +570,35 @@ test("getProcessIdentity on win32 is null on junk output, timeout, exit 244, a s
   const base = { platform: "win32", ...psBase };
   for (const result of [
     { status: 0, stdout: "not a number\r\n", stderr: "", error: null },
-    { status: 0, stdout: "ID 4242 1\r\nZugriff verweigert\r\n", stderr: "", error: null },
+    { status: 0, stdout: `ID ${PROBE_PID} 1\r\nZugriff verweigert\r\n`, stderr: "", error: null },
     { status: 0, stdout: "", stderr: "", error: null },
     { status: null, stdout: "", stderr: "", error: Object.assign(new Error("t"), { code: "ETIMEDOUT" }) },
     { status: 244, stdout: "", stderr: "", error: null }
   ]) {
     resetWindowsIdentityCircuit();
-    assert.equal(getProcessIdentity(4242, { ...base, runCommandImpl: () => result }), null);
+    let calls = 0;
+    const runCommandImpl = () => {
+      calls += 1;
+      return result;
+    };
+    assert.equal(getProcessIdentity(PROBE_PID, { ...base, runCommandImpl }), null);
+    assert.equal(calls, 1, "must probe the fixture PID");
   }
   resetWindowsIdentityCircuit();
   const never = () => assert.fail("must not probe");
-  assert.equal(getProcessIdentity(4242, { ...base, timeoutMs: 0, runCommandImpl: never }), null);
+  assert.equal(getProcessIdentity(PROBE_PID, { ...base, timeoutMs: 0, runCommandImpl: never }), null);
   assert.equal(getProcessIdentity(-1, { ...base, runCommandImpl: never }), null);
   assert.equal(getProcessIdentity(2 ** 31, { ...base, runCommandImpl: never }), null);
 });
 
 test("getProcessIdentities on posix equals the per-pid probe", () => {
-  const readFileSyncImpl = (p) => `${p.split("/")[2]} (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 ${p.includes("/41/") ? 111 : 222} 0 0 0`;
-  const map = getProcessIdentities([41, 42], { platform: "linux", readFileSyncImpl });
-  assert.deepEqual([...map.entries()], [[41, "linux:111"], [42, "linux:222"]]);
+  const second = process.pid === 4244 ? 4245 : 4244;
+  const readFileSyncImpl = (file) => {
+    const pid = Number(file.split("/")[2]);
+    return LINUX_STAT(pid === PROBE_PID ? 111 : 222, pid);
+  };
+  const map = getProcessIdentities([PROBE_PID, second], { platform: "linux", readFileSyncImpl });
+  assert.deepEqual([...map.entries()], [[PROBE_PID, "linux:111"], [second, "linux:222"]]);
 });
 
 // Two fresh, unrelated node processes must agree on the same live pid's win32
