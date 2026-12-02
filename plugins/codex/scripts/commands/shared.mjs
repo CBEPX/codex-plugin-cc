@@ -371,7 +371,7 @@ export async function handleTaskWorker(argv, runners) {
           ...request,
           onProgress: progress
         }),
-      { logFile }
+      { logFile, directCancelCapable: true }
     );
   } finally {
     clearInterval(directCancelWatcher);

@@ -7,7 +7,7 @@ import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { makeTempDir, run } from "./helpers.mjs";
-import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
+import { getLinuxPidNamespaceIdentity, getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
 import { createJobProgressUpdater, markJobDead, reapDeadJobs, resetWin32ProbeMemo, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 import {
   listJobs,
@@ -52,7 +52,12 @@ test("a stale reaper snapshot preserves an acknowledged direct cancellation for 
   const job = { id: "job-stale-direct-cancel", status: "running", transport: "direct", background: true, pid: child.pid };
   seedJob(workspace, job);
   const stale = listJobs(workspace)[0];
-  writeJobFile(workspace, job.id, { ...job, directCancelState: "signalled" });
+  writeJobFile(workspace, job.id, {
+    ...job,
+    directCancelCapable: true,
+    ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {}),
+    directCancelState: "signalled"
+  });
 
   assert.equal(markJobDead(workspace, stale, "worker exited").status, "running");
   assert.equal(readJobFile(resolveJobFile(workspace, job.id)).directCancelState, "signalled");
@@ -67,8 +72,13 @@ test("the direct worker sends no signal before acquiring the state lock", { skip
     import fs from "node:fs";
     import { watchDirectWorkerCancel } from ${JSON.stringify(TRACKED_JOBS_URL)};
     import { STATE_LOCK_TIMEOUT_CODE, writeJobFile } from ${JSON.stringify(stateUrl)};
+    import { getLinuxPidNamespaceIdentity } from ${JSON.stringify(new URL("./process.mjs", TRACKED_JOBS_URL).href)};
     const workspace = ${JSON.stringify(workspace)};
-    const job = { id: "job-locked-direct-cancel", status: "running", background: true, transport: "direct", pid: process.pid, directCancelState: "requested" };
+    const job = {
+      id: "job-locked-direct-cancel", status: "running", background: true, transport: "direct", pid: process.pid,
+      directCancelCapable: true, ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {}),
+      directCancelState: "requested"
+    };
     writeJobFile(workspace, job.id, job);
     const mkdirSync = fs.mkdirSync;
     const signals = [];

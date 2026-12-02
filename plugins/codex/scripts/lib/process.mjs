@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -722,9 +723,21 @@ function liveLinuxGroupMembers(groupId) {
   }
 }
 
+export function getLinuxPidNamespaceIdentity() {
+  if (process.platform !== "linux") return null;
+  try {
+    const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const { dev, ino } = fs.statSync("/proc/self/ns/pid", { bigint: true });
+    if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(bootId) || ino <= 0n) return null;
+    return createHash("sha256").update(`${bootId}:${dev}:${ino}`).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
 export function livePosixGroupMembers(groupId) {
   if (process.platform === "linux") {
-    // Both ps and the /proc fallback see IDs in the procfs mount's namespace.
+    // The scan sees IDs in the procfs mount's namespace.
     try {
       const status = fs.readFileSync("/proc/self/status", "utf8");
       const local = /^NSpid:[ \t]+([1-9]\d*)[ \t]*$/m.exec(status);
@@ -732,14 +745,12 @@ export function livePosixGroupMembers(groupId) {
     } catch {
       return null;
     }
+    return liveLinuxGroupMembers(groupId);
   }
   const result = runCommand("/bin/ps", ["-ax", "-o", "pid=,pgid=,stat="], {
     timeoutMs: 500,
     env: { ...process.env, LC_ALL: "C" }
   });
-  if (process.platform === "linux" && result.error?.code === "ENOENT") {
-    return liveLinuxGroupMembers(groupId);
-  }
   if (result.error || result.status !== 0 || !result.stdout.trim()) {
     return null;
   }
@@ -768,7 +779,7 @@ export function isPosixWorkerGone(pid, expectedIdentity) {
   if (process.platform === "linux") {
     try {
       const record = linuxProcessGroup(pid);
-      return !record || /^[ZX]/.test(record.state);
+      return record ? /^[ZX]/.test(record.state) : isPidAlive(pid) === false;
     } catch {
       return false;
     }

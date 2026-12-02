@@ -14,7 +14,7 @@ import {
   isWorkerTerminalRecord,
   resolveCancelableJob
 } from "../lib/job-control.mjs";
-import { appendLogLine, reconcileDirectCancel } from "../lib/tracked-jobs.mjs";
+import { appendLogLine, directCancelRefusal, reconcileDirectCancel } from "../lib/tracked-jobs.mjs";
 import { emitCancelPending, renderCancelReport } from "../lib/render.mjs";
 
 export async function handleCancel(argv) {
@@ -51,6 +51,8 @@ export async function handleCancel(argv) {
       if (!pid || current?.pid !== pid || current.transport !== "direct" || indexed?.transport !== "direct") {
         return { ...direct, directDecision: { pending: true, reason: "identity-unavailable" } };
       }
+      const refusal = directCancelRefusal(current);
+      if (refusal) return { ...direct, directDecision: { pending: true, reason: refusal } };
       if (!current.directCancelState) {
         writeJobFile(workspaceRoot, job.id, { ...current, directCancelState: "requested" });
       }

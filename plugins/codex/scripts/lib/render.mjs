@@ -534,7 +534,11 @@ export function renderCancelPending(decision, pid, jobId) {
     : decision.reason === "kill-failed" ? " (unverified)" : "";
   // The root exited but part of its tree did not: nothing "waits for the worker".
   const rootGone = survivors.length > 0 && decision.rootAlive === false;
-  const tail = decision.directGroup
+  const tail = decision.reason === "legacy-direct-worker"
+    ? "Finish the job from the session or plugin version that started it."
+    : decision.reason === "worker-namespace-unverified"
+    ? "Retry cancel from the worker's host and PID namespace."
+    : decision.directGroup
     ? "the job stays running. Retry cancel to verify the worker and app-server have exited."
     : decision.status === "failed"
     ? "the shared runtime has not confirmed that the turn ended. The recorded job remains failed."

@@ -24,7 +24,7 @@ import {
   waitFor
 } from "./helpers.mjs";
 import { loadBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { getProcessIdentity, processCommandLine } from "../plugins/codex/scripts/lib/process.mjs";
+import { getLinuxPidNamespaceIdentity, getProcessIdentity, processCommandLine } from "../plugins/codex/scripts/lib/process.mjs";
 import {
   listJobs,
   readJobFile,
@@ -656,7 +656,13 @@ test("retry confirms a direct cancellation when the first exit check was unavail
   // The cancel process cannot observe group exit, but its worker can still stop the group.
   const preload = path.join(binDir, "fail-exit-probe.mjs");
   fs.writeFileSync(preload, `import childProcess from "node:child_process";
+import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+const readdirSync = fs.readdirSync;
+fs.readdirSync = (file, options) => {
+  if (file === "/proc") throw new Error("group observation unavailable");
+  return readdirSync(file, options);
+};
 const spawnSync = childProcess.spawnSync;
 childProcess.spawnSync = (file, args, options) => {
   if (file === "/bin/ps" && args.join(" ") === "-ax -o pid=,pgid=,stat=") {
@@ -703,7 +709,12 @@ test("a dead direct worker without an acknowledgement is failed after its group 
     background: true,
     pid: exited.pid
   };
-  writeJobFile(repo, job.id, { ...job, directCancelState: "requested" });
+  writeJobFile(repo, job.id, {
+    ...job,
+    directCancelCapable: true,
+    ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {}),
+    directCancelState: "requested"
+  });
   upsertJob(repo, job);
 
   const result = run(process.execPath, [SCRIPT, "status", job.id, "--json"], { cwd: repo, timeout: 10000 });
@@ -729,7 +740,12 @@ test("a reused direct worker PID with an empty original group is failed without 
     pidIdentity: "earlier-worker-identity"
   };
   assert.ok(getProcessIdentity(unrelated.pid));
-  writeJobFile(repo, job.id, { ...job, directCancelState: "requested" });
+  writeJobFile(repo, job.id, {
+    ...job,
+    directCancelCapable: true,
+    ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {}),
+    directCancelState: "requested"
+  });
   upsertJob(repo, job);
 
   const result = run(process.execPath, [SCRIPT, "status", job.id, "--json"], { cwd: repo, timeout: 10000 });
@@ -738,6 +754,58 @@ test("a reused direct worker PID with an empty original group is failed without 
   assert.equal(JSON.parse(result.stdout).job.status, "failed", diag);
   assert.match(readJobRecord(repo, job.id).errorMessage, /did not acknowledge cancellation/, diag);
   assert.equal(isAlive(unrelated.pid), true, diag);
+});
+
+test("a mismatched Linux PID namespace preserves direct cancellation state", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  const preload = path.join(binDir, "linux-namespace.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+    Object.defineProperty(process, "platform", { value: "linux" });
+    const readFileSync = fs.readFileSync;
+    const statSync = fs.statSync;
+    fs.readFileSync = (file, options) => {
+      if (file === "/proc/self/status") return "NSpid: " + process.pid + "\\n";
+      if (file === "/proc/sys/kernel/random/boot_id") return "23840bf2-a692-4bc7-8cb7-a50aefabade8";
+      return readFileSync(file, options);
+    };
+    fs.statSync = (file, options) => file === "/proc/self/ns/pid" ? { dev: 4n, ino: 404n } : statSync(file, options);
+  `);
+  const job = {
+    id: "task-foreign-namespace",
+    workspaceRoot: repo,
+    jobClass: "task",
+    status: "running",
+    phase: "starting",
+    transport: "direct",
+    background: true,
+    pid: 2147483647,
+    directCancelCapable: true,
+    workerPidNamespace: "a".repeat(64)
+  };
+  writeJobFile(repo, job.id, job);
+  upsertJob(repo, job);
+  const cancel = run(process.execPath, ["--import", preload, SCRIPT, "cancel", job.id, "--json"], { cwd: repo });
+  assert.equal(cancel.status, 1, cancel.stderr);
+  assert.equal(JSON.parse(cancel.stdout).reason, "worker-namespace-unverified", cancel.stdout);
+  assert.equal(readJobRecord(repo, job.id).directCancelState, undefined);
+
+  writeJobFile(repo, job.id, { ...job, directCancelState: "signalled" });
+  const status = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).job.status, "running", status.stdout);
+  assert.equal(readJobRecord(repo, job.id).directCancelState, "signalled");
+});
+
+test("a legacy direct worker tells the caller to finish it in the old session", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const job = { id: "task-legacy-direct-cancel", status: "running", transport: "direct", background: true, pid: 2147483647 };
+  writeJobFile(repo, job.id, job);
+  upsertJob(repo, job);
+  const result = run(process.execPath, [SCRIPT, "cancel", job.id], { cwd: repo });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /session or plugin version that started it/);
+  assert.equal(readJobRecord(repo, job.id).status, "running");
 });
 
 test("cancel preserves a completed task result", () => {

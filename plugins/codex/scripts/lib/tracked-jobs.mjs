@@ -3,7 +3,7 @@ import process from "node:process";
 
 import { archiveFinishedJob, ownedArchiveFields, rememberArchivableTask, retryPendingArchive } from "./thread-archive.mjs";
 import { isActiveJobStatus, isTerminalRecord } from "./job-status.mjs";
-import { getProcessIdentities, getProcessIdentity, isPidAlive, isPosixWorkerGone, livePosixGroupMembers, processCommandLine, terminateOwnPosixGroup } from "./process.mjs";
+import { getLinuxPidNamespaceIdentity, getProcessIdentities, getProcessIdentity, isPidAlive, isPosixWorkerGone, livePosixGroupMembers, processCommandLine, terminateOwnPosixGroup } from "./process.mjs";
 
 import {
   nowIso,
@@ -198,6 +198,10 @@ export async function runTrackedJob(job, runner, options = {}) {
     phase: "starting",
     pid: process.pid,
     pidIdentity,
+    ...(options.directCancelCapable && process.platform !== "win32" ? {
+      directCancelCapable: true,
+      ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {})
+    } : {}),
     logFile: options.logFile ?? job.logFile ?? null
   };
   // A cancel between the spawn and here already wrote a terminal record: the
@@ -355,6 +359,7 @@ function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
   if (hasPendingDirectCancel(stored)) {
     return reconcileDirectCancelLocked(workspaceRoot, stored) ?? jobSummary;
   }
+  if (retainUnverifiedDirectWorker(stored, jobSummary)) return jobSummary;
   return writeStoppedJobLocked(workspaceRoot, base, "failed", errorMessage);
 }
 
@@ -404,6 +409,21 @@ function hasPendingDirectCancel(stored) {
     (stored.directCancelState === "requested" || stored.directCancelState === "signalled");
 }
 
+export function directCancelRefusal(stored) {
+  if (stored?.directCancelCapable !== true) return "legacy-direct-worker";
+  if (process.platform === "linux" || "workerPidNamespace" in stored) {
+    const local = getLinuxPidNamespaceIdentity();
+    if (!local || local !== stored.workerPidNamespace) return "worker-namespace-unverified";
+  }
+  return null;
+}
+
+function retainUnverifiedDirectWorker(stored, indexed) {
+  return process.platform !== "win32" && (stored?.background === true || indexed.background === true) &&
+    (indexed.transport === "direct" || (stored?.transport === "direct" && indexed.transport !== "broker")) &&
+    directCancelRefusal(stored) !== null;
+}
+
 // Both status and cancel use the same locked terminal transition. Only an
 // acknowledgement from the worker plus a complete group scan proves cancel.
 export function reconcileDirectCancel(workspaceRoot, jobId, lockWaitMs = undefined) {
@@ -420,6 +440,7 @@ export function reconcileDirectCancel(workspaceRoot, jobId, lockWaitMs = undefin
 }
 
 function reconcileDirectCancelLocked(workspaceRoot, stored) {
+  if (directCancelRefusal(stored)) return null;
   const pid = stored.pid;
   if (!Number.isInteger(pid) || pid <= 1) return null;
   const acknowledged = stored.directCancelState === "signalled";
@@ -452,7 +473,7 @@ export function watchDirectWorkerCancel(workspaceRoot, jobId) {
     try {
       terminateOwnPosixGroup((sendTerm) => withStateLock(workspaceRoot, () => {
         const stored = readRequest();
-        if (!stored) return;
+        if (!stored || directCancelRefusal(stored)) return;
         sendTerm();
         writeJobFile(workspaceRoot, jobId, { ...stored, directCancelState: "signalled" });
       }, { waitMs: 100 }));
@@ -609,6 +630,7 @@ export function reapDeadJobs(workspaceRoot, jobs, options = {}) {
     if (hasPendingDirectCancel(stored)) {
       return reconcileDirectCancel(workspaceRoot, job.id, waitFor()) ?? job;
     }
+    if (retainUnverifiedDirectWorker(stored, job)) return job;
     // The queued record carries no pid of its own — the parent records it in an
     // atomic sidecar instead of rewriting the worker's job file.
     const { pid, identity } = resolveJobPid(workspaceRoot, job);
