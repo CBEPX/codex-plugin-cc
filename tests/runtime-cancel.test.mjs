@@ -466,8 +466,8 @@ test("a job file forged to transport direct does not take the direct kill path w
   assert.ok(fakeState.lastInterrupt, `the interrupt was sent (brokered path)\n${jobDiagnostics(repo, jobId)}`);
 });
 
-for (const queued of [true, false]) {
-  const stage = queued ? "before dispatch" : "after a brokered start without a turn ID";
+for (const stage of ["before dispatch", "after a brokered start without a turn ID", "with a legacy start record without transport"]) {
+  const queued = stage === "before dispatch";
   test(`cancel handles an awaited task ${stage}`, { skip: IS_WIN, timeout: 35000 }, async (t) => {
     const repo = seededRepo();
     const binDir = makeTempDir();
@@ -499,6 +499,11 @@ for (const queued of [true, false]) {
       return stored.status === "running" && stored.pid && fs.existsSync(marker) ? stored : null;
     }, { timeoutMs: 15000 });
     killJobWorkerAfter(t, repo, job.id);
+    if (!queued) assert.equal(job.transport, "broker", jobDiagnostics(repo, job.id));
+    if (stage === "with a legacy start record without transport") {
+      writeJobFile(repo, job.id, { ...job, transport: null });
+      upsertJob(repo, { id: job.id, transport: null });
+    }
 
     const cancel = run(process.execPath, [SCRIPT, "cancel", job.id, "--json"], { cwd: repo, env, timeout: 10000 });
     const diag = `${cancel.stdout}\n${cancel.stderr}\n${jobDiagnostics(repo, job.id)}`;
@@ -512,7 +517,6 @@ for (const queued of [true, false]) {
       assert.equal(fs.existsSync(resolveJobRequestFile(repo, job.id)), false, diag);
       assert.equal(fs.existsSync(marker), false, diag);
     } else {
-      assert.equal(job.transport, "broker", diag);
       assert.equal(payload.cancellationPending, true, diag);
       assert.equal(payload.reason, "turn-not-interrupted", diag);
       assert.equal(readJobRecord(repo, job.id).status, "running", diag);

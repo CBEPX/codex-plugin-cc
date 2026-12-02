@@ -46,20 +46,23 @@ export async function handleCancel(argv) {
       // The index can receive a progress patch before the per-job record does.
       const indexed = listJobs(workspaceRoot).find((entry) => entry.id === job.id);
       const { pid, identity } = resolveJobPid(workspaceRoot, indexed ?? job);
-      if (isTerminalRecord(current)) {
+      if (current?.turnCompletionConfirmed !== false && isTerminalRecord(current)) {
         finishCancel({ workspaceRoot, job, existing, pid: null, identity: null, interrupt: { attempted: false, interrupted: false }, options });
         return null;
       }
+      const currentDirect = current?.transport === "direct" && indexed?.transport === "direct";
       const latestTurnId = current?.turnId ?? indexed?.turnId;
       const latestThreadId = current?.threadId ?? indexed?.threadId;
-      if (latestTurnId && latestThreadId) {
+      if (!currentDirect && current?.turnCompletionConfirmed !== false && latestTurnId && latestThreadId) {
         return { turnId: latestTurnId, threadId: latestThreadId };
       }
-      const brokered = current?.transport === "broker" || indexed?.transport === "broker";
-      const startUnconfirmed = (current?.status === "running" || indexed?.status === "running") &&
-        (job.jobClass === "review" || brokered);
+      // Older workers may dispatch before recording their transport.
+      const startUnconfirmed = !currentDirect && [current, indexed].some((record) =>
+        record?.status === "running" &&
+        (job.jobClass === "review" || record.transport === "broker" || record.phase === "starting")
+      );
       if (startUnconfirmed || current?.turnCompletionConfirmed === false) {
-        emitCancelPending({ pending: true, reason: "turn-not-interrupted", interruptAttempted: false, status: current?.status, survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
+        emitCancelPending({ pending: true, reason: "turn-not-interrupted", interruptAttempted: false, status: current?.status ?? indexed?.status, survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
         process.exitCode = 1;
         return null;
       }
