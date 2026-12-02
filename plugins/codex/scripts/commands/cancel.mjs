@@ -40,7 +40,7 @@ export async function handleCancel(argv) {
   // without the turn's end) is the safe one.
   const direct = existing.transport === "direct" && job.transport === "direct";
 
-  if (!direct && !turnId && (job.jobClass === "review" || job.jobClass === "task")) {
+  if (!direct && !turnId && (!job.jobClass || job.jobClass === "review" || job.jobClass === "task")) {
     const refreshedTurn = withStateLock(workspaceRoot, () => {
       const current = readStoredJob(workspaceRoot, job.id);
       // The index can receive a progress patch before the per-job record does.

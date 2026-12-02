@@ -1463,6 +1463,12 @@ export async function runAppServerTurn(cwd, options = {}) {
   // A resume must run on its own app-server: a broker-backed server keeps the
   // thread loaded, so `thread/resume` becomes a hot rejoin and its config,
   // approvalPolicy and sandbox overrides are ignored.
+  const disableBroker = Boolean(options.resumeThreadId) ||
+    (options.sandbox === "workspace-write" && resolveTurnTimeoutMs(options.turnTimeoutMs) > 0);
+  if (disableBroker) {
+    // Cancel can stop the owned worker even while initialize is blocked.
+    emitProgress(options.onProgress, "Starting direct Codex app-server.", "starting", { transport: "direct" });
+  }
   return withAppServer(cwd, async (client) => {
     let response;
     let ownedThread = Boolean(options.persistThread);
@@ -1554,7 +1560,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       touchedFiles: collectTouchedFiles(turnState.fileChanges),
       commandExecutions: turnState.commandExecutions
     };
-  }, { disableBroker: Boolean(options.resumeThreadId) || (options.sandbox === "workspace-write" && resolveTurnTimeoutMs(options.turnTimeoutMs) > 0) });
+  }, { disableBroker });
 }
 
 export async function findLatestTaskThread(cwd) {
