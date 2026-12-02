@@ -3,6 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
@@ -765,7 +766,10 @@ test("a mismatched Linux PID namespace preserves direct cancellation state", { s
     const readFileSync = fs.readFileSync;
     const statSync = fs.statSync;
     fs.readFileSync = (file, options) => {
-      if (file === "/proc/self/status") return "NSpid: " + process.pid + "\\n";
+      if (file === "/proc/self/status") {
+        const observed = process.env.TEST_OUTER_PROCFS === "1" ? process.pid + " " + process.pid : process.pid;
+        return "NSpid: " + observed + "\\n";
+      }
       if (file === "/proc/sys/kernel/random/boot_id") return "23840bf2-a692-4bc7-8cb7-a50aefabade8";
       return readFileSync(file, options);
     };
@@ -807,6 +811,21 @@ test("a mismatched Linux PID namespace preserves direct cancellation state", { s
   const indexOnly = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
   assert.equal(indexOnly.status, 0, indexOnly.stderr);
   assert.equal(JSON.parse(indexOnly.stdout).job.status, "running", indexOnly.stdout);
+
+  const sameNamespace = {
+    ...job,
+    pid: process.pid,
+    workerPidNamespace: createHash("sha256").update("23840bf2-a692-4bc7-8cb7-a50aefabade8:4:404").digest("hex")
+  };
+  writeJobFile(repo, job.id, sameNamespace);
+  upsertJob(repo, sameNamespace);
+  const outerProcfs = run(process.execPath, ["--import", preload, SCRIPT, "cancel", job.id, "--json"], {
+    cwd: repo,
+    env: { ...process.env, TEST_OUTER_PROCFS: "1" }
+  });
+  assert.equal(outerProcfs.status, 1, outerProcfs.stderr);
+  assert.equal(JSON.parse(outerProcfs.stdout).reason, "worker-namespace-unverified", outerProcfs.stdout);
+  assert.equal(readJobRecord(repo, job.id).directCancelState, undefined);
 });
 
 test("an unverified Linux procfs mount does not block ordinary dead or abandoned queued job cleanup", { skip: IS_WIN }, () => {

@@ -414,6 +414,7 @@ function hasPendingDirectCancel(stored) {
 
 export function directCancelRefusal(stored) {
   if (stored?.directCancelCapable !== true) return "legacy-direct-worker";
+  if (process.platform === "linux" && !linuxProcfsMatchesPidNamespace()) return "worker-namespace-unverified";
   if (process.platform === "linux" || "workerPidNamespace" in stored) {
     const local = getLinuxPidNamespaceIdentity();
     if (!local || local !== stored.workerPidNamespace) return "worker-namespace-unverified";
