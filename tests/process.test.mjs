@@ -99,6 +99,22 @@ test("Linux detached ownership uses the caller's own procfs record across PID na
   assert.deepEqual(JSON.parse(result.stdout), []);
 });
 
+test("Linux group observation is inconclusive with a procfs mount from an outer PID namespace", { skip: IS_WIN }, () => {
+  const script = `
+    import fs from "node:fs";
+    import { livePosixGroupMembers } from ${JSON.stringify(PROCESS_MJS_URL)};
+    Object.defineProperty(process, "platform", { value: "linux" });
+    const readFileSync = fs.readFileSync;
+    fs.readFileSync = (file, options) => file === "/proc/self/status"
+      ? "Name:\\tnode\\nNSpid:\\t" + process.pid + "\\t" + process.pid + "\\n"
+      : readFileSync(file, options);
+    process.stdout.write(JSON.stringify(livePosixGroupMembers(2147483647)));
+  `;
+  const result = run(process.execPath, ["--input-type=module", "-e", script]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout), null);
+});
+
 test("a detached worker escalates when recording the TERM acknowledgement fails", { skip: IS_WIN }, async () => {
   const output = path.join(makeTempDir(), "signals.json");
   const script = `

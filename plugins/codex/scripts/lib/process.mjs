@@ -723,6 +723,16 @@ function liveLinuxGroupMembers(groupId) {
 }
 
 export function livePosixGroupMembers(groupId) {
+  if (process.platform === "linux") {
+    // Both ps and the /proc fallback see IDs in the procfs mount's namespace.
+    try {
+      const status = fs.readFileSync("/proc/self/status", "utf8");
+      const local = /^NSpid:[ \t]+([1-9]\d*)[ \t]*$/m.exec(status);
+      if (Number(local?.[1]) !== process.pid) return null;
+    } catch {
+      return null;
+    }
+  }
   const result = runCommand("/bin/ps", ["-ax", "-o", "pid=,pgid=,stat="], {
     timeoutMs: 500,
     env: { ...process.env, LC_ALL: "C" }
