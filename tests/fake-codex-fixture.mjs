@@ -581,7 +581,10 @@ rl.on("line", (line) => {
       }
 
 	      case "turn/start": {
-	        if (BEHAVIOR === "turn-start-silent") break;
+	        if (BEHAVIOR === "turn-start-silent") {
+	          fs.writeFileSync(path.join(path.dirname(STATE_PATH), "turn-start-pending"), "");
+	          break;
+	        }
 	        if (BEHAVIOR === "turn-start-fails") {
 	          throw new Error("turn/start failed after thread resolution");
 	        }
@@ -614,7 +617,13 @@ rl.on("line", (line) => {
           ? structuredReviewPayload(prompt)
           : taskPayload(prompt, thread.name && thread.name.startsWith("Codex Companion Task") && prompt.includes("Continue from the current thread state"));
 
-        if (BEHAVIOR === "error-notification" || BEHAVIOR === "error-notification-retry") {
+        const failFirstResume = BEHAVIOR === "error-notification-once-on-resume" &&
+          state.lastThreadResume?.threadId === thread.id && !state.capacityErrorSent;
+        if (BEHAVIOR === "error-notification" || BEHAVIOR === "error-notification-retry" || failFirstResume) {
+          if (failFirstResume) {
+            state.capacityErrorSent = true;
+            saveState(state);
+          }
           send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
           send({
             method: "error",
@@ -631,7 +640,7 @@ rl.on("line", (line) => {
               { completed: { type: "agentMessage", id: "msg_" + turnId, text: payload, phase: "final_answer" } }
             ]);
           }
-          // error-notification: no turn/completed ever arrives.
+          // A terminal error notification is sent without turn/completed.
           break;
         }
         if (BEHAVIOR === "async-after-final") {

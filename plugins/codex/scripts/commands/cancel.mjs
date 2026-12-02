@@ -59,7 +59,7 @@ export async function handleCancel(argv) {
   // ends the wait; polled outside the state lock, which the worker's own
   // terminal write takes. A record that is already terminal ends it at once,
   // whether or not the interrupt was acknowledged (a zero window reads once).
-  // No turn recorded → nothing to wait for (v1.4.1 path).
+  // Without a turn ID, check whether a worker can be starting a shared turn.
   let turnEnded = false;
   if (!direct && turnId) {
     const stored = await waitForTerminalRecord(workspaceRoot, job.id, interrupt.interrupted ? TURN_INTERRUPT_ACK_MS : 0);
@@ -77,10 +77,14 @@ export async function handleCancel(argv) {
     pid = null;
     identity = null;
   }
-  if (!direct && !turnId && job.jobClass === "review") {
+  if (!direct && !turnId && (job.jobClass === "review" || job.jobClass === "task")) {
     return withStateLock(workspaceRoot, () => {
       const current = readStoredJob(workspaceRoot, job.id);
-      if (current?.status === "running" || current?.turnCompletionConfirmed === false) {
+      // A starting worker can have sent its RPC before receiving a turn ID.
+      // Stopping that worker alone cannot confirm the shared turn stopped.
+      const startUnconfirmed = current?.status === "running" &&
+        (job.jobClass === "review" || current.phase === "starting" || current.transport === "broker");
+      if (startUnconfirmed || current?.turnCompletionConfirmed === false) {
         emitCancelPending({ pending: true, reason: "turn-not-interrupted", interruptAttempted: interrupt.attempted, status: current.status, survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
         process.exitCode = 1;
         return;

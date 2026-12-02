@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
@@ -27,10 +28,10 @@ function spawnBroker({ cwd, endpoint, env, idleTimeoutMs }) {
   });
 }
 
-function connectClient(endpoint) {
+function connectClient(endpoint, { allowHalfOpen = false } = {}) {
   const target = parseBrokerEndpoint(endpoint);
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection({ path: target.path });
+    const socket = net.createConnection({ path: target.path, allowHalfOpen });
     socket.once("connect", () => resolve(socket));
     socket.once("error", reject);
   });
@@ -200,8 +201,8 @@ test("broker refuses clients that connect after the idle shutdown starts", async
 
 // A JSON-RPC client that keeps every message the broker sent, so a test can wait
 // for one instead of guessing at timings.
-async function openClient(endpoint) {
-  const socket = await connectClient(endpoint);
+async function openClient(endpoint, options) {
+  const socket = await connectClient(endpoint, options);
   socket.setEncoding("utf8");
   const messages = [];
   let buffer = "";
@@ -388,14 +389,14 @@ function processesMatching(pattern) {
   return found.stdout.split("\n").map((line) => line.trim()).filter(Boolean);
 }
 
-// Shutting down takes time — the app-server child has to go, then the client
-// sockets. A second trigger arriving in that window (another signal, or a
+// Shutting down sends FIN to the client sockets before waiting for the
+// app-server child. A second trigger during teardown (another signal, or a
 // `broker/shutdown` already in the queue) used to be answered with an immediate
 // `return`, and *its* caller then exited the process: out from under the child
 // still being killed, the sockets still being closed, and the endpoint, pid file
 // and ownership record still on disk.
 // Windows: graceful SIGTERM handling is not modelled (TerminateProcess), and pgrep does not exist.
-test("a second shutdown trigger does not exit before the first has cleaned up", { skip: IS_WIN }, async () => {
+test("a second shutdown trigger does not exit before the first has cleaned up", { skip: IS_WIN }, async (t) => {
   const binDir = makeTempDir();
   installFakeCodex(binDir);
   const workspace = makeTempDir();
@@ -416,21 +417,26 @@ test("a second shutdown trigger does not exit before the first has cleaned up", 
       stdio: ["ignore", "pipe", "pipe"]
     }
   );
+  let brokerLog = "";
+  broker.stderr.on("data", (chunk) => {
+    brokerLog = (brokerLog + chunk).slice(-6000);
+  });
 
-  let halfOpen = null;
+  let client = null;
   try {
     assert.equal(await waitForBrokerEndpoint(endpoint, 3000), true);
     await waitFor(() => processesMatching(binDir).length > 0, 3000, "the fake app-server never started");
 
-    halfOpen = net.createConnection({ path: endpointPath, allowHalfOpen: true });
-    await new Promise((resolve, reject) => {
-      halfOpen.once("connect", resolve);
-      halfOpen.once("error", reject);
-    });
+    client = await openClient(endpoint, { allowHalfOpen: true });
+    const initialized = await client.request(1, "initialize");
+    assert.ok(initialized.result, "the broker must be serving this client before shutdown");
 
-    broker.kill("SIGTERM");
-    await delay(150);
-    broker.kill("SIGTERM");
+    const fin = once(client.socket, "end", { signal: AbortSignal.timeout(3000) });
+    const firstSignalSent = broker.kill("SIGTERM");
+    await fin;
+    assert.equal(firstSignalSent, true, "the first SIGTERM must reach the broker");
+    assert.ok(processesMatching(binDir).length > 0, "the app-server child must still be alive after the FIN");
+    assert.equal(broker.kill("SIGTERM"), true, "the second SIGTERM must reach the broker during teardown");
 
     const exited = await waitForExit(broker, { timeoutMs: 10000 });
     assert.equal(exited.code, 0, "the broker must exit cleanly, once");
@@ -439,8 +445,25 @@ test("a second shutdown trigger does not exit before the first has cleaned up", 
     assert.equal(fs.existsSync(endpointPath), false, "the endpoint socket must be removed");
     assert.equal(fs.existsSync(pidFile), false, "the pid file must be removed");
     assert.equal(loadBrokerSession(workspace), null, "the ownership record must be cleared");
+  } catch (error) {
+    t.diagnostic(JSON.stringify({
+      brokerPid: broker.pid,
+      exitCode: broker.exitCode,
+      signalCode: broker.signalCode,
+      appServerPids: processesMatching(binDir),
+      socket: {
+        path: endpointPath,
+        exists: fs.existsSync(endpointPath),
+        receivedFin: client?.socket.readableEnded,
+        destroyed: client?.socket.destroyed
+      },
+      pidFileExists: fs.existsSync(pidFile),
+      ownershipRecord: loadBrokerSession(workspace),
+      brokerStderr: brokerLog
+    }, null, 2));
+    throw error;
   } finally {
-    halfOpen?.destroy();
+    client?.socket.destroy();
     if (broker.exitCode === null && broker.signalCode === null) {
       broker.kill("SIGKILL");
     }

@@ -1589,6 +1589,36 @@ test("task fails fast when Codex sends a terminal error notification (#698)", ()
   assert.match(result.stderr, /Codex error: Selected model is at capacity/);
 });
 
+test("task resumes the same thread immediately after a terminal capacity error", { timeout: 90_000 }, () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "error-notification-once-on-resume");
+  const options = { cwd: repo, env: buildEnv(binDir), timeout: 30_000 };
+
+  const seeded = run(process.execPath, [SCRIPT, "task", "--json", "initial task"], options);
+  assert.equal(seeded.status, 0, seeded.stderr);
+  const { threadId } = JSON.parse(seeded.stdout);
+  assert.ok(threadId);
+
+  const failed = run(process.execPath, [SCRIPT, "task", "--resume-last", "--json", "follow up"], options);
+  const retried = run(process.execPath, [SCRIPT, "task", "--resume-last", "--json", "follow up"], options);
+
+  assert.equal(failed.status, 1, failed.stderr || failed.stdout);
+  const failure = JSON.parse(failed.stdout);
+  assert.equal(failure.errorMessage, "Selected model is at capacity");
+  assert.equal(failure.threadId, threadId);
+  assert.equal(retried.status, 0, retried.status === 0 ? undefined : `${retried.stderr || retried.stdout}\n${jobDiagnostics(repo, null)}`);
+  const retry = JSON.parse(retried.stdout);
+  assert.equal(retry.threadId, threadId);
+  assert.match(retry.rawOutput, /Resumed the prior run/);
+
+  const failedJob = readStateIndex(repo).jobs.find((job) => job.status === "failed");
+  assert.ok(failedJob, "the capacity error must leave a failed job record");
+  const record = readJobRecord(repo, failedJob.id);
+  assert.equal(record.transport, "direct");
+  assert.equal(record.appServerExited, true, record.appServerExited ? undefined : jobDiagnostics(repo, failedJob.id));
+});
+
 test("task keeps running through an error notification that Codex will retry", () => {
   const repo = makeTempDir();
   initGitRepo(repo);
