@@ -490,7 +490,9 @@ export class CodexAppServerClient {
     const connectDirect = async () => {
       const direct = new SpawnedCodexAppServerClient(cwd, options);
       try {
-        await direct.initialize();
+        await (options.startDirect
+          ? options.startDirect(() => direct.initialize())
+          : direct.initialize());
         return direct;
       } catch (error) {
         await direct.close().catch(() => {});

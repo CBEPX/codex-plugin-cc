@@ -7,11 +7,9 @@ import { getProcessIdentities, getProcessIdentity, isPidAlive, processCommandLin
 
 import {
   nowIso,
-  readJobFile,
   readStoredJob,
   removeJobPidFile,
   removeJobRequestFile,
-  resolveJobFile,
   resolveJobLogFile,
   resolveJobPid,
   upsertJob,
@@ -144,17 +142,15 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       return;
     }
 
-    upsertJob(workspaceRoot, patch);
-
-    const jobFile = resolveJobFile(workspaceRoot, jobId);
-    if (!fs.existsSync(jobFile)) {
-      return;
-    }
-
-    const storedJob = readJobFile(jobFile);
-    writeJobFile(workspaceRoot, jobId, {
-      ...storedJob,
-      ...patch
+    withStateLock(workspaceRoot, () => {
+      const storedJob = readStoredJob(workspaceRoot, jobId);
+      if (isTerminalRecord(storedJob)) {
+        return;
+      }
+      upsertJob(workspaceRoot, patch);
+      if (storedJob) {
+        writeJobFile(workspaceRoot, jobId, { ...storedJob, ...patch });
+      }
     });
   };
 }
@@ -535,6 +531,11 @@ export function reapDeadJobs(workspaceRoot, jobs, options = {}) {
       // Terminal on disk: markJobDead keeps the real result and reconciles it
       // into the index rather than failing the job.
       return markJobDead(workspaceRoot, job, DEAD_WORKER_MESSAGE, waitFor());
+    }
+    // A previous direct cancel may already have stopped the worker. Keep the
+    // recorded group ownership until cancel can verify the remaining members.
+    if (job.directCancelMembers && stored?.transport === "direct") {
+      return job;
     }
     // The queued record carries no pid of its own — the parent records it in an
     // atomic sidecar instead of rewriting the worker's job file.

@@ -521,20 +521,22 @@ export function looksLikeVerificationCommand(command) {
   );
 }
 
-// Pending cancel, rendered once for the three sinks. On posix `survivors` is
-// always [] and `reason` is v1.4.0's, so json/text/logLine are byte-identical
-// to v1.4.0 there; only win32 adds a survivors suffix and a stderr diagnostic.
+// Render pending cancellation once for stdout, stderr and the job log.
 export function renderCancelPending(decision, pid, jobId) {
   const survivors = decision.survivors ?? [];
   // A brokered job may have no pid to name (its worker was never signalled).
-  const pending = `cancellation not confirmed: worker ${pid == null ? "" : `pid ${pid} `}left running (${decision.reason})`;
+  const pending = decision.directGroup
+    ? `cancellation not confirmed: worker group ${pid} (${decision.reason})`
+    : `cancellation not confirmed: worker ${pid == null ? "" : `pid ${pid} `}left running (${decision.reason})`;
   const survivorText = survivors.map((s) => `${s.pid}:${s.identity ?? "unknown"}`).join(" ");
   const suffix = survivors.length > 0
     ? ` worker tree survivors: ${survivorText}`
     : decision.reason === "kill-failed" ? " (unverified)" : "";
   // The root exited but part of its tree did not: nothing "waits for the worker".
   const rootGone = survivors.length > 0 && decision.rootAlive === false;
-  const tail = decision.status === "failed"
+  const tail = decision.directGroup
+    ? "the job stays running until its worker and app-server exit is verified."
+    : decision.status === "failed"
     ? "the shared runtime has not confirmed that the turn ended. The recorded job remains failed."
     : rootGone
     ? `worker pid ${pid} exited but part of its tree is still running (survivors: ${survivorText}); the job stays running until the reaper judges it.`

@@ -3,8 +3,8 @@ import process from "node:process";
 import { maybePrintCommandHelp, outputCommandResult, parseCommandInput, resolveCommandCwd } from "../lib/cli.mjs";
 import { interruptAppServerTurn, TURN_INTERRUPT_ACK_MS } from "../lib/codex.mjs";
 import { isTerminalRecord } from "../lib/job-status.mjs";
-import { isPidAlive, terminateRecordedProcess, workerCommandLine } from "../lib/process.mjs";
-import { listJobs, nowIso, readStoredJob, resolveJobPid, withStateLock } from "../lib/state.mjs";
+import { isPidAlive, terminateOwnedPosixGroup, terminateRecordedProcess, workerCommandLine } from "../lib/process.mjs";
+import { listJobs, nowIso, readStoredJob, resolveJobPid, upsertJob, withStateLock } from "../lib/state.mjs";
 import {
   brokerExclusion,
   brokerPresence,
@@ -34,10 +34,8 @@ export async function handleCancel(argv) {
   let turnId = existing.turnId ?? job.turnId ?? null;
   // A direct worker owns its app-server: a second client cannot reach it (it
   // would start a codex of its own), and the kill below takes it down.
-  // Defense in depth: the updater patches the index under the state lock, then
-  // the file outside it (the index leads by one write); a file that says direct while
-  // the index does not is forged or torn, and the brokered path (no kill
-  // without the turn's end) is the safe one.
+  // Require agreement between the index and job file before trusting a direct
+  // record. A torn or forged record takes the brokered path.
   const direct = existing.transport === "direct" && job.transport === "direct";
 
   if (!direct && !turnId && (!job.jobClass || job.jobClass === "review" || job.jobClass === "task")) {
@@ -114,8 +112,9 @@ export async function handleCancel(argv) {
   // A broker saves its starting record under the same lock before it spawns, so
   // none can start between this read and the kill script's snapshot. The kill
   // is bounded like SessionEnd's win32 step, under the other takers' lock wait.
-  if (process.platform === "win32") {
-    withStateLock(workspaceRoot, () => finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded, options }));
+  const ownedGroup = process.platform !== "win32" && direct && job.background === true;
+  if (process.platform === "win32" || ownedGroup) {
+    withStateLock(workspaceRoot, () => finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded, ownedGroup, options }));
   } else {
     finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded, options });
   }
@@ -138,34 +137,54 @@ async function waitForTerminalRecord(workspaceRoot, jobId, timeoutMs) {
 
 const WIN32_CANCEL_KILL_MS = 4000;
 
-function finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded = false, options }) {
+function stopDirectGroup(workspaceRoot, jobId, pid, identity) {
+  const stored = readStoredJob(workspaceRoot, jobId);
+  if (isTerminalRecord(stored)) {
+    return { pending: false, causedByCancel: false };
+  }
+  const indexed = listJobs(workspaceRoot).find(({ id }) => id === jobId);
+  if (stored?.transport !== "direct" || indexed?.transport !== "direct" || indexed.pid !== pid || indexed.pidIdentity !== identity) {
+    return { pending: true, reason: "identity-unavailable", survivors: [] };
+  }
+  const previous = Array.isArray(indexed.directCancelMembers) ? indexed.directCancelMembers : null;
+  const decision = terminateOwnedPosixGroup(pid, identity, previous, (members) => {
+    upsertJob(workspaceRoot, { id: jobId, directCancelMembers: members });
+  });
+  return { ...decision, causedByCancel: !decision.pending };
+}
+
+function stopWorker(workspaceRoot, jobId, pid, identity) {
   const win32 = process.platform === "win32";
   const broker = win32 ? brokerPresence(workspaceRoot) : null;
   const exclude = brokerExclusion(broker);
   // A broker record without a win32 identity (a starting one included) cannot be
-  // excluded safely: refuse rather than risk killing the shared broker under the worker.
+  // excluded safely.
   const kill = broker && exclude === null
     ? { attempted: false, delivered: false, reason: "identity-unavailable" }
-    : terminateRecordedProcess(pid, { identity, commandLineMatch: workerCommandLine(job.id), exclude: exclude ?? [], ...(win32 ? { timeoutMs: WIN32_CANCEL_KILL_MS } : {}) });
-  // A worker we may not signal, or whose signal reached nothing, but that is
-  // still alive is not cancelled: the job stays running, and the sidecar stays
-  // so a later cancel or the reaper can still find it.
-  // win32, the root was gone before the kill (241): only the worker's own terminal
-  // record, read under the kill's lock, proves its tree closed.
-  const workerProved = win32 && kill.reason === "process-missing" && isWorkerProvedRecord(readStoredJob(workspaceRoot, job.id));
-  const decision = cancelDecision({ pid, kill, alive: isPidAlive(pid), workerProved });
+    : terminateRecordedProcess(pid, { identity, commandLineMatch: workerCommandLine(jobId), exclude: exclude ?? [], ...(win32 ? { timeoutMs: WIN32_CANCEL_KILL_MS } : {}) });
+  const goneClean = win32 && kill.reason === "process-missing";
+  const workerProved = goneClean && isWorkerProvedRecord(readStoredJob(workspaceRoot, jobId));
+  return {
+    ...cancelDecision({ pid, kill, alive: isPidAlive(pid), workerProved }),
+    causedByCancel: kill.attempted === true && kill.delivered === true,
+    leftRunning: pid && !kill.attempted && !goneClean ? `worker pid ${pid} left running: ${kill.reason}` : null
+  };
+}
+
+function finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded = false, ownedGroup = false, options }) {
+  const decision = ownedGroup
+    ? { ...stopDirectGroup(workspaceRoot, job.id, pid, identity), directGroup: true, interruptAttempted: false }
+    : stopWorker(workspaceRoot, job.id, pid, identity);
   if (decision.pending) {
     emitCancelPending(decision, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
     process.exitCode = 1;
     return;
   }
-  // win32: a root proven gone with no orphans was not left running.
-  const goneClean = win32 && kill.reason === "process-missing";
-  const leftRunning = pid && !kill.attempted && !goneClean ? `worker pid ${pid} left running: ${kill.reason}` : null;
-
+  const leftRunning = decision.leftRunning ?? null;
   const completedAt = nowIso();
   const nextJob = {
     ...job,
+    ...(ownedGroup ? { directCancelMembers: null } : {}),
     status: "cancelled",
     phase: "cancelled",
     pid: null,
@@ -176,7 +195,7 @@ function finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, 
   };
   // A brokered cancel caused the finish only when its acknowledged interrupt met
   // the worker's own record; neither alone proves it.
-  const kept = commitCancel(workspaceRoot, job, nextJob, existing, { leftRunning, causedByCancel: turnEnded || (kill.attempted === true && kill.delivered === true), log: (line) => appendLogLine(job.logFile, line) });
+  const kept = commitCancel(workspaceRoot, job, nextJob, existing, { leftRunning, causedByCancel: turnEnded || decision.causedByCancel, log: (line) => appendLogLine(job.logFile, line) });
   const common = {
     jobId: job.id,
     title: job.title,

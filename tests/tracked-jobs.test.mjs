@@ -458,6 +458,22 @@ test("runTrackedJob keeps the transport the turn/started patch recorded on the f
   assert.equal(readJobFile(resolveJobFile(workspace, bare.id)).transport ?? null, null);
 });
 
+test("late direct transport progress preserves the terminal result and phase", async () => {
+  const workspace = makeTempDir();
+  const job = { id: "job-late-progress", status: "queued", workspaceRoot: workspace };
+  seedJob(workspace, job);
+  const onProgress = createJobProgressUpdater(workspace, job.id);
+  await runTrackedJob(job, async () => ({ exitStatus: 0, payload: {}, rendered: "result", summary: "ok" }));
+  const files = () => ({
+    stored: readJobFile(resolveJobFile(workspace, job.id)),
+    indexed: listJobs(workspace).find((entry) => entry.id === job.id)
+  });
+  const result = files();
+  assert.equal(result.stored.status, "completed");
+  onProgress({ message: "Starting direct Codex app-server.", phase: "starting", transport: "direct" });
+  assert.deepEqual(files(), result);
+});
+
 // A live pid is not proof of a live worker: the OS may have handed the number to
 // something else (#743). The recorded identity tells them apart.
 test("reapDeadJobs fails a running job whose pid was recycled by another process", () => {

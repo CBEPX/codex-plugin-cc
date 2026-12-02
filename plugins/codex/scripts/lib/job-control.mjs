@@ -360,7 +360,8 @@ export function commitCancel(workspaceRoot, job, nextJob, existing, { leftRunnin
       pidIdentity: null,
       requestFile: null,
       errorMessage: nextJob.errorMessage,
-      completedAt: nextJob.completedAt
+      completedAt: nextJob.completedAt,
+      ...(nextJob.directCancelMembers === null ? { directCancelMembers: null } : {})
     });
     return null;
   });

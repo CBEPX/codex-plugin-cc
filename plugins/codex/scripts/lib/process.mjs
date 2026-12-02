@@ -683,6 +683,103 @@ export function terminateRecordedProcess(pid, options = {}) {
   return { ...(outcome && typeof outcome === "object" ? outcome : { attempted: true, delivered: true }), reason };
 }
 
+// A detached worker leads its own POSIX process group. A snapshot of its
+// live members lets a later cancel prove ownership even after the leader dies.
+function livePosixGroupMembers(groupId) {
+  const result = runCommand("/bin/ps", ["-ax", "-o", "pid=,pgid=,stat="], {
+    timeoutMs: 500,
+    env: { ...process.env, LC_ALL: "C" }
+  });
+  if (result.error || result.status !== 0 || !result.stdout.trim()) {
+    return null;
+  }
+  const members = [];
+  for (const line of result.stdout.trim().split("\n")) {
+    const row = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
+    if (!row) {
+      return null;
+    }
+    if (Number(row[2]) === groupId && !/^[ZX]/.test(row[3])) {
+      members.push(Number(row[1]));
+    }
+  }
+  return members;
+}
+
+export function terminateOwnedPosixGroup(groupId, rootIdentity, previous, saveOwnership) {
+  const pending = (reason, survivors = []) => ({
+    pending: true,
+    reason,
+    survivors: survivors.map((pid) => ({ pid }))
+  });
+  if (!Number.isInteger(groupId) || groupId <= 1 || groupId === process.pid || typeof rootIdentity !== "string" || !rootIdentity) {
+    return pending("identity-unavailable");
+  }
+
+  const lookup = (pid, timeoutMs) => getProcessIdentity(pid, {
+    timeoutMs,
+    runCommandImpl: (_command, args, options) => runCommand("/bin/ps", args, options)
+  });
+  const root = { pid: groupId, identity: rootIdentity };
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  let ownership = previous;
+  let members = livePosixGroupMembers(groupId);
+  for (const [signal, graceMs] of /** @type {const} */ ([["SIGTERM", 150], ["SIGKILL", 500]])) {
+    if (!members) {
+      return pending("unverified");
+    }
+    if (members.length === 0) {
+      return ownership ? { pending: false } : pending("process-missing");
+    }
+
+    const probeDeadline = Date.now() + 600;
+    const identified = members.map((pid) => ({
+      pid,
+      identity: lookup(pid, Math.min(200, probeDeadline - Date.now()))
+    }));
+    // A surviving member anchors the original group after the worker exits. The
+    // group stays allocated while that member belongs to it.
+    const anchor = [root, ...(ownership ?? [])].find((entry) => entry?.identity && identified.some(
+      ({ pid, identity }) => pid === entry.pid && identity === entry.identity
+    ));
+    if (!anchor) {
+      return pending("identity-mismatch", members);
+    }
+
+    // Save proof before the signal so a retry can verify any survivors.
+    ownership = identified.filter(({ identity }) => identity);
+    saveOwnership(ownership);
+    const anchorGroup = runCommand("/bin/ps", ["-o", "pgid=", "-p", String(anchor.pid)], { timeoutMs: 200 });
+    if (anchorGroup.error || anchorGroup.status !== 0 || Number(anchorGroup.stdout.trim()) !== groupId ||
+        lookup(anchor.pid, 200) !== anchor.identity) {
+      return pending("identity-mismatch", members);
+    }
+    try {
+      process.kill(-groupId, signal);
+    } catch (error) {
+      if (error?.code !== "ESRCH") {
+        return pending("kill-failed", members);
+      }
+    }
+
+    const deadline = Date.now() + graceMs;
+    for (;;) {
+      members = livePosixGroupMembers(groupId);
+      if (!members) {
+        return pending("unverified");
+      }
+      if (members.length === 0) {
+        return { pending: false };
+      }
+      if (Date.now() >= deadline) {
+        break;
+      }
+      Atomics.wait(pause, 0, 0, 25);
+    }
+  }
+  return pending("kill-failed", members);
+}
+
 // True when the PID is running, false when it is provably gone (ESRCH), null
 // when the question does not apply (no PID) — EPERM means it exists but belongs
 // to someone else. Known limitation: a zombie reads as alive, and a recycled PID

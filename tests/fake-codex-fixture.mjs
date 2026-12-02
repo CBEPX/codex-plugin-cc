@@ -356,7 +356,10 @@ rl.on("line", (line) => {
   try {
     switch (message.method) {
       case "initialize":
-        if (BEHAVIOR === "initialize-stalls") break;
+        if (BEHAVIOR === "initialize-stalls") {
+          fs.writeFileSync(path.join(path.dirname(STATE_PATH), "initialize-pending"), String(process.pid));
+          break;
+        }
         state.capabilities = message.params.capabilities || null;
         saveState(state);
         send({ id: message.id, result: { userAgent: "fake-codex-app-server" } });

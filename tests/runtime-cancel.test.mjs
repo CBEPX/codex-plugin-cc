@@ -24,7 +24,7 @@ import {
   waitFor
 } from "./helpers.mjs";
 import { loadBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
+import { getProcessIdentity, processCommandLine } from "../plugins/codex/scripts/lib/process.mjs";
 import {
   listJobs,
   readJobFile,
@@ -527,41 +527,122 @@ for (const stage of ["before dispatch", "after a brokered start without a turn I
   });
 }
 
-for (const stage of ["turn start", "initialize"]) {
-  test(`cancel stops a cold resume while its direct ${stage} is pending`, { skip: IS_WIN, timeout: 35000 }, async (t) => {
+for (const [mode, args, behavior, immune] of [
+  ["cold resume while starting the turn", ["--resume-last"], "turn-start-silent", false],
+  ["cold resume while initializing", ["--resume-last"], "initialize-stalls", false],
+  ["fresh bounded write while initializing", ["--fresh", "--write", "--turn-timeout-ms", "12000"], "initialize-stalls", false],
+  ["broker fallback while initializing", ["--fresh"], "initialize-stalls", false],
+  ["cold resume with a SIGTERM-immune app-server", ["--resume-last"], "initialize-stalls", true]
+]) {
+  test(`cancel stops the direct worker for a ${mode}`, { skip: IS_WIN, timeout: 35000 }, async (t) => {
     const repo = seededRepo();
     const binDir = makeTempDir();
     const env = buildEnv(binDir);
-    installFakeCodex(binDir);
-    const seed = run(process.execPath, [SCRIPT, "task", "--json", "seed"], { cwd: repo, env, timeout: 15000 });
-    assert.equal(seed.status, 0, seed.stderr);
-
-    const statePath = path.join(binDir, "fake-codex-state.json");
-    const starts = JSON.parse(fs.readFileSync(statePath, "utf8")).appServerStarts;
-    installFakeCodex(binDir, stage === "initialize" ? "initialize-stalls" : "turn-start-silent");
-    t.after(() => run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) }));
-    const launch = run(process.execPath, [SCRIPT, "task", "--resume-last", "--background", "--json", "resume"], { cwd: repo, env });
+    if (args.includes("--resume-last")) {
+      installFakeCodex(binDir);
+      const seed = run(process.execPath, [SCRIPT, "task", "--json", "seed"], { cwd: repo, env, timeout: 15000 });
+      assert.equal(seed.status, 0, seed.stderr);
+    }
+    installFakeCodex(binDir, behavior);
+    const initMarker = path.join(binDir, "initialize-pending");
+    const launchEnv = {
+      ...env,
+      ...(mode.startsWith("broker fallback") ? { CODEX_COMPANION_APP_SERVER_ENDPOINT: `unix:${path.join(binDir, "missing.sock")}` } : {}),
+      ...(immune ? { FAKE_CODEX_IGNORE_SIGTERM: "1" } : {})
+    };
+    let appServerPid;
+    t.after(() => {
+      if (appServerPid && processCommandLine(appServerPid)?.includes(binDir)) {
+        try { process.kill(appServerPid, "SIGKILL"); } catch {}
+      }
+      run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) });
+    });
+    const launch = run(process.execPath, [SCRIPT, "task", ...args, "--background", "--json", "work"], { cwd: repo, env: launchEnv });
     assert.equal(launch.status, 0, launch.stderr);
     const { jobId } = JSON.parse(launch.stdout);
     killJobWorkerAfter(t, repo, jobId);
-    await waitFor(() => stage === "initialize"
-      ? readFakeStateWhileWriting(statePath)?.appServerStarts > starts
-      : fs.existsSync(path.join(binDir, "turn-start-pending")), { timeoutMs: 15000 });
+    if (behavior === "initialize-stalls") {
+      appServerPid = await waitFor(() => fs.existsSync(initMarker) && Number(fs.readFileSync(initMarker, "utf8")), { timeoutMs: 15000 });
+      assert.equal(isAlive(appServerPid), true, jobDiagnostics(repo, jobId));
+    } else {
+      await waitFor(() => fs.existsSync(path.join(binDir, "turn-start-pending")), { timeoutMs: 15000 });
+    }
     const pending = readJobRecord(repo, jobId);
     assert.equal(pending.status, "running", jobDiagnostics(repo, jobId));
     assert.ok(!pending.turnId, jobDiagnostics(repo, jobId));
 
-    const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env, timeout: 10000 });
-    const diag = `${cancel.stdout}\n${cancel.stderr}\n${jobDiagnostics(repo, jobId)}`;
+    const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env: launchEnv, timeout: 10000 });
+    const diag = `${cancel.stdout}
+${cancel.stderr}
+${jobDiagnostics(repo, jobId)}`;
     assert.equal(cancel.status, 0, diag);
     assert.equal(pending.transport, "direct", diag);
     const payload = JSON.parse(cancel.stdout);
     assert.equal(payload.status, "cancelled", diag);
     assert.equal(payload.turnInterruptAttempted, false, diag);
     assert.equal(readJobRecord(repo, jobId).status, "cancelled", diag);
-    await waitFor(() => !isAlive(pending.pid));
+    for (const pid of [pending.pid, appServerPid].filter(Boolean)) {
+      assert.ok(!isAlive(pid) || /<defunct>/.test(processCommandLine(pid) ?? ""), `pid ${pid} still running
+${diag}`);
+    }
   });
 }
+
+test("retry confirms a direct cancellation when the first exit check was unavailable", { skip: IS_WIN, timeout: 35000 }, async (t) => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  const env = buildEnv(binDir, { FAKE_CODEX_IGNORE_SIGTERM: "1" });
+  installFakeCodex(binDir, "initialize-stalls");
+  const marker = path.join(binDir, "initialize-pending");
+  const launched = run(process.execPath, [SCRIPT, "task", "--fresh", "--write", "--turn-timeout-ms", "12000", "--background", "--json", "work"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  t.after(() => {
+    if (!fs.existsSync(marker)) return;
+    const pid = Number(fs.readFileSync(marker, "utf8"));
+    if (processCommandLine(pid)?.includes(binDir)) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+  });
+  const appServerPid = await waitFor(() => fs.existsSync(marker) && Number(fs.readFileSync(marker, "utf8")));
+  const workerPid = readJobRecord(repo, jobId).pid;
+  // Leave ownership checks and the signal intact, then fail only the exit probe.
+  const preload = path.join(binDir, "fail-exit-probe.mjs");
+  fs.writeFileSync(preload, `import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+const spawnSync = childProcess.spawnSync;
+let groupScans = 0;
+childProcess.spawnSync = (file, args, options) => {
+  if (file === "/bin/ps" && args.join(" ") === "-ax -o pid=,pgid=,stat=" && ++groupScans > 1) {
+    return { status: 1, signal: null, stdout: "", stderr: "" };
+  }
+  return spawnSync(file, args, options);
+};
+syncBuiltinESMExports();
+`);
+  const pending = run(process.execPath, ["--import", preload, SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env, timeout: 10000 });
+  const diag = `${pending.stdout}
+${pending.stderr}
+${jobDiagnostics(repo, jobId)}`;
+  assert.equal(pending.status, 1, diag);
+  assert.equal(JSON.parse(pending.stdout).cancellationPending, true, diag);
+  await waitFor(() => !isAlive(workerPid) || /<defunct>/.test(processCommandLine(workerPid) ?? ""));
+  assert.equal(isAlive(appServerPid), true, diag);
+  assert.equal(fs.existsSync(resolveJobPidFile(repo, jobId)), true, diag);
+  const status = run(process.execPath, [SCRIPT, "status", jobId, "--json"], { cwd: repo, env });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).job.status, "running", diag);
+  const retried = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env, timeout: 10000 });
+  assert.equal(retried.status, 0, `${retried.stdout}
+${retried.stderr}
+${jobDiagnostics(repo, jobId)}`);
+  assert.equal(JSON.parse(retried.stdout).status, "cancelled");
+  assert.ok(!isAlive(appServerPid) || /<defunct>/.test(processCommandLine(appServerPid) ?? ""));
+  assert.equal(fs.existsSync(resolveJobPidFile(repo, jobId)), false);
+  assert.equal(readJobRecord(repo, jobId).directCancelMembers, null);
+  assert.equal(readStateIndex(repo).jobs.find(({ id }) => id === jobId).directCancelMembers, null);
+});
 
 test("cancel preserves a completed task result", () => {
   const repo = seededRepo();
