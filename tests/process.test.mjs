@@ -3,7 +3,9 @@ import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import childProcess, { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { IS_WIN, makeTempDir, run } from "./helpers.mjs";
@@ -21,6 +23,7 @@ import {
   runCommand,
   runPowerShell,
   systemRoot,
+  livePosixGroupMembers,
   terminateProcessTree,
   terminateRecordedProcess,
   workerCommandLine
@@ -35,6 +38,104 @@ const PROBE_PID = process.pid === 4242 ? 4243 : 4242;
 const PS_UNDER = "D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const existsPs = (p) => p === PS_UNDER;
 const psBase = { env: { SystemRoot: "D:\\Win" }, timeoutMs: 1000, existsSyncImpl: existsPs };
+
+test("Linux observes a detached process group without procps", { skip: process.platform !== "linux" }, async () => {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  const originalSpawnSync = childProcess.spawnSync;
+  try {
+    await once(child, "spawn");
+    const exited = once(child, "exit");
+    childProcess.spawnSync = (command, args, options) => command === "/bin/ps"
+      ? { status: null, signal: null, stdout: "", stderr: "", error: Object.assign(new Error("ps unavailable"), { code: "ENOENT" }) }
+      : originalSpawnSync(command, args, options);
+    syncBuiltinESMExports();
+
+    assert.deepEqual(livePosixGroupMembers(child.pid), [child.pid]);
+    child.kill();
+    await exited;
+    assert.deepEqual(livePosixGroupMembers(child.pid), []);
+  } finally {
+    childProcess.spawnSync = originalSpawnSync;
+    syncBuiltinESMExports();
+    child.kill("SIGKILL");
+  }
+});
+
+test("a shell job group leader cannot signal its group as a detached worker", { skip: IS_WIN }, () => {
+  const script = `
+    import assert from "node:assert/strict";
+    import { execFileSync } from "node:child_process";
+    import { terminateOwnPosixGroup } from ${JSON.stringify(PROCESS_MJS_URL)};
+    const [pgid, status] = execFileSync("/bin/ps", ["-o", "pgid=,stat=", "-p", String(process.pid)], { encoding: "utf8" }).trim().split(/\\s+/);
+    assert.equal(Number(pgid), process.pid);
+    assert.doesNotMatch(status, /s/);
+    process.kill = (pid, signal) => assert.fail(\`unexpected signal \${signal} to \${pid}\`);
+    terminateOwnPosixGroup(() => assert.fail("unexpected acknowledgement"));
+  `;
+  const result = run("/bin/bash", ["-c", 'set -m; "$@" & worker=$!; wait "$worker"', "shell-job", process.execPath, "--input-type=module", "-e", script]);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test("Linux detached ownership uses the caller's own procfs record across PID namespaces", { skip: IS_WIN }, () => {
+  const script = `
+    import fs from "node:fs";
+    import { terminateOwnPosixGroup } from ${JSON.stringify(PROCESS_MJS_URL)};
+    Object.defineProperty(process, "platform", { value: "linux" });
+    const numericPid = process.pid;
+    const namespacePid = numericPid + 100000;
+    const readFileSync = fs.readFileSync;
+    fs.readFileSync = (file, options) => {
+      if (file === \`/proc/\${numericPid}/stat\`) return \`\${numericPid} (foreign) S 1 \${numericPid} \${numericPid}\`;
+      if (file === "/proc/self/stat") return \`\${namespacePid} (caller) S 1 11 11\`;
+      return readFileSync(file, options);
+    };
+    const signals = [];
+    process.kill = (pid, signal) => signals.push([pid, signal]);
+    terminateOwnPosixGroup((sendTerm) => sendTerm?.());
+    process.stdout.write(JSON.stringify(signals));
+  `;
+  const result = run(process.execPath, ["--input-type=module", "-e", script]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), []);
+});
+
+test("Linux group observation is inconclusive with a procfs mount from an outer PID namespace", { skip: IS_WIN }, () => {
+  const script = `
+    import fs from "node:fs";
+    import { livePosixGroupMembers } from ${JSON.stringify(PROCESS_MJS_URL)};
+    Object.defineProperty(process, "platform", { value: "linux" });
+    const readFileSync = fs.readFileSync;
+    fs.readFileSync = (file, options) => file === "/proc/self/status"
+      ? "Name:\\tnode\\nNSpid:\\t" + process.pid + "\\t" + process.pid + "\\n"
+      : readFileSync(file, options);
+    process.stdout.write(JSON.stringify(livePosixGroupMembers(2147483647)));
+  `;
+  const result = run(process.execPath, ["--input-type=module", "-e", script]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout), null);
+});
+
+test("a detached worker escalates when recording the TERM acknowledgement fails", { skip: IS_WIN }, async () => {
+  const output = path.join(makeTempDir(), "signals.json");
+  const script = `
+    import fs from "node:fs";
+    import { terminateOwnPosixGroup } from ${JSON.stringify(PROCESS_MJS_URL)};
+    const signals = [];
+    process.kill = (pid, signal) => signals.push([pid, signal]);
+    try {
+      terminateOwnPosixGroup((sendTerm) => {
+        sendTerm();
+        throw new Error("cannot record acknowledgement");
+      });
+    } catch (error) {
+      if (error.message !== "cannot record acknowledgement") throw error;
+    }
+    fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify(signals));
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { detached: true, stdio: "ignore" });
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(output, "utf8")), [[0, "SIGTERM"], [0, "SIGKILL"]]);
+});
 
 test("terminateProcessTree uses taskkill on Windows", () => {
   let captured = null;

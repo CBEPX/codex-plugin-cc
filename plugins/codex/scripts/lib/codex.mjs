@@ -52,7 +52,7 @@ import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 import { isActiveJobStatus } from "./job-status.mjs";
 import { looksLikeVerificationCommand, shorten } from "./render.mjs";
-import { listJobs } from "./state.mjs";
+import { listJobs, withStateLock } from "./state.mjs";
 import { reapDeadJobs } from "./tracked-jobs.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
@@ -859,10 +859,19 @@ function withCloseOutcome(result, closed) {
   return result && typeof result === "object" ? { ...result, appServerExited: closed?.exited === true } : result;
 }
 
-async function withAppServer(cwd, fn, clientOptions = {}) {
+async function withAppServer(cwd, fn, clientOptions = {}, onProgress = undefined) {
+  const connectionOptions = {
+    ...clientOptions,
+    startDirect: onProgress && ((initialize) => withStateLock(cwd, () => {
+      // Serialize ownership publication and spawn with cancellation. The lock
+      // ends while initialize is awaiting its response.
+      emitProgress(onProgress, "Starting direct Codex app-server.", "starting", { transport: "direct" });
+      return initialize();
+    }))
+  };
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, clientOptions);
+    client = await CodexAppServerClient.connect(cwd, connectionOptions);
     const result = await fn(client);
     return withCloseOutcome(result, await client.close());
   } catch (error) {
@@ -880,7 +889,7 @@ async function withAppServer(cwd, fn, clientOptions = {}) {
       throw error;
     }
 
-    const directClient = await CodexAppServerClient.connect(cwd, { ...clientOptions, disableBroker: true });
+    const directClient = await CodexAppServerClient.connect(cwd, { ...connectionOptions, disableBroker: true });
     let result;
     try {
       result = await fn(directClient);
@@ -1391,7 +1400,7 @@ export async function runAppServerReview(cwd, options = {}) {
       error: turnState.error,
       stderr: cleanCodexStderr(client.stderr)
     };
-  });
+  }, {}, options.onProgress);
 }
 
 export async function importExternalAgentSession(cwd, options = {}) {
@@ -1463,6 +1472,8 @@ export async function runAppServerTurn(cwd, options = {}) {
   // A resume must run on its own app-server: a broker-backed server keeps the
   // thread loaded, so `thread/resume` becomes a hot rejoin and its config,
   // approvalPolicy and sandbox overrides are ignored.
+  const disableBroker = Boolean(options.resumeThreadId) ||
+    (options.sandbox === "workspace-write" && resolveTurnTimeoutMs(options.turnTimeoutMs) > 0);
   return withAppServer(cwd, async (client) => {
     let response;
     let ownedThread = Boolean(options.persistThread);
@@ -1473,7 +1484,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       );
       ownedThread = Boolean(owned);
       await restoreOwnedThread(client, cwd, options.resumeThreadId, owned);
-      emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
+      emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting", { transport: client.transport });
       response = await resumeThread(client, options.resumeThreadId, cwd, {
         config: options.config,
         approvalPolicy: options.approvalPolicy,
@@ -1554,7 +1565,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       touchedFiles: collectTouchedFiles(turnState.fileChanges),
       commandExecutions: turnState.commandExecutions
     };
-  }, { disableBroker: Boolean(options.resumeThreadId) || (options.sandbox === "workspace-write" && resolveTurnTimeoutMs(options.turnTimeoutMs) > 0) });
+  }, { disableBroker }, options.onProgress);
 }
 
 export async function findLatestTaskThread(cwd) {

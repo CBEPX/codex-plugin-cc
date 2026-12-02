@@ -3,6 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
@@ -24,7 +25,7 @@ import {
   waitFor
 } from "./helpers.mjs";
 import { loadBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
+import { getLinuxPidNamespaceIdentity, getProcessIdentity, processCommandLine } from "../plugins/codex/scripts/lib/process.mjs";
 import {
   listJobs,
   readJobFile,
@@ -197,13 +198,20 @@ test("cancel through the no-identity command-line fallback refuses a foreign pid
   assert.notEqual(JSON.parse(after.stdout).job.status, "running");
 });
 
+function blockTaskWorkerAtStartup(binDir, env) {
+  const preload = path.join(binDir, "worker-blocks-at-start.mjs");
+  fs.writeFileSync(preload, 'if (process.argv.includes("task-worker")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);\n');
+  env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --import ${pathToFileURL(preload).href}`.trim();
+}
+
 // The parent records the worker's identity next to its pid, so cancel can prove
 // the pid is still that worker before signalling it.
 test("a background worker's pid sidecar carries its identity and cancel signals it", async () => {
   const repo = seededRepo();
   const binDir = makeTempDir();
   installFakeCodex(binDir);
-  const env = buildEnv(binDir, { FAKE_CODEX_TURN_DELAY_MS: "8000" });
+  const env = buildEnv(binDir);
+  blockTaskWorkerAtStartup(binDir, env);
   const launched = run(process.execPath, [SCRIPT, "task", "--background", "--json", "slow"], { cwd: repo, env });
   assert.equal(launched.status, 0, launched.stderr);
   const jobId = JSON.parse(launched.stdout).jobId;
@@ -212,12 +220,9 @@ test("a background worker's pid sidecar carries its identity and cancel signals 
     assert.ok(Number.isInteger(sidecar.pid));
     assert.equal(sidecar.identity, getProcessIdentity(sidecar.pid));
     assert.match(sidecar.identity, /^(linux|darwin|win32):/);
-    // v1.4.1 refuses kills while the broker record has no identity (Windows start window).
-    if (IS_WIN) {
-      await waitFor(() => (/^win32:\d+$/.test(loadBrokerSession(repo)?.pidIdentity ?? "") ? "ready" : null));
-    }
+    assert.equal(readJobRecord(repo, jobId).status, "queued", jobDiagnostics(repo, jobId));
     const cancel = run(process.execPath, [SCRIPT, "cancel", jobId], { cwd: repo, env });
-    assert.equal(cancel.status, 0, cancel.stderr);
+    assert.equal(cancel.status, 0, `${cancel.stderr}\n${jobDiagnostics(repo, jobId)}`);
     assert.doesNotMatch(cancel.stdout, /left running/);
     await waitFor(() => {
       try { process.kill(sidecar.pid, 0); return false; } catch (error) { return error?.code === "ESRCH"; }
@@ -460,6 +465,466 @@ test("a job file forged to transport direct does not take the direct kill path w
   assert.equal(listJobs(repo).find((entry) => entry.id === jobId)?.transport, "broker", "the index was never forged");
   const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
   assert.ok(fakeState.lastInterrupt, `the interrupt was sent (brokered path)\n${jobDiagnostics(repo, jobId)}`);
+});
+
+for (const stage of ["before dispatch", "after a brokered start without a turn ID", "with a legacy start record without transport", "with a legacy task record without a job class"]) {
+  const queued = stage === "before dispatch";
+  test(`cancel handles an awaited task ${stage}`, { skip: IS_WIN, timeout: 35000 }, async (t) => {
+    const repo = seededRepo();
+    const binDir = makeTempDir();
+    installFakeCodex(binDir, "turn-start-silent");
+    const marker = path.join(binDir, "turn-start-pending");
+    const env = buildEnv(binDir);
+    if (queued) blockTaskWorkerAtStartup(binDir, env);
+
+    const child = spawn(process.execPath, [SCRIPT, "task", "--await", "--await-timeout-ms", "30000", "cancel before turn ID"], { cwd: repo, env, stdio: "ignore" });
+    const exited = new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", resolve);
+    });
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) });
+    });
+    const stateFile = path.join(resolveStateDir(repo), "state.json");
+    const job = await waitFor(() => {
+      if (!fs.existsSync(stateFile)) return null;
+      const candidate = readStateIndex(repo).jobs?.[0];
+      if (!candidate) return null;
+      if (!fs.existsSync(resolveJobFile(repo, candidate.id))) return null;
+      const stored = readJobRecord(repo, candidate.id);
+      if (!stored || stored.turnId) return null;
+      if (queued) {
+        return stored.status === "queued" && fs.existsSync(resolveJobPidFile(repo, stored.id)) ? stored : null;
+      }
+      return stored.status === "running" && stored.pid && fs.existsSync(marker) ? stored : null;
+    }, { timeoutMs: 15000 });
+    killJobWorkerAfter(t, repo, job.id);
+    if (!queued) assert.equal(job.transport, "broker", jobDiagnostics(repo, job.id));
+    if (stage.startsWith("with a legacy")) {
+      const legacy = { transport: null };
+      if (stage === "with a legacy task record without a job class") legacy.jobClass = undefined;
+      writeJobFile(repo, job.id, { ...job, ...legacy });
+      upsertJob(repo, { id: job.id, ...legacy });
+    }
+
+    const cancel = run(process.execPath, [SCRIPT, "cancel", job.id, "--json"], { cwd: repo, env, timeout: 10000 });
+    const diag = `${cancel.stdout}\n${cancel.stderr}\n${jobDiagnostics(repo, job.id)}`;
+    assert.equal(cancel.status, queued ? 0 : 1, diag);
+    const payload = JSON.parse(cancel.stdout);
+    if (queued) {
+      assert.equal(payload.turnInterruptAttempted, false, diag);
+      assert.equal(payload.status, "cancelled", diag);
+      assert.equal(await exited, 1, diag);
+      assert.equal(readJobRecord(repo, job.id).status, "cancelled", diag);
+      assert.equal(fs.existsSync(resolveJobRequestFile(repo, job.id)), false, diag);
+      assert.equal(fs.existsSync(marker), false, diag);
+    } else {
+      assert.equal(payload.cancellationPending, true, diag);
+      assert.equal(payload.reason, "turn-not-interrupted", diag);
+      assert.equal(readJobRecord(repo, job.id).status, "running", diag);
+      assert.equal(isAlive(job.pid), true, diag);
+    }
+  });
+}
+
+for (const [mode, args, behavior, immune] of [
+  ["cold resume while starting the turn", ["--resume-last"], "turn-start-silent", false],
+  ["cold resume while initializing", ["--resume-last"], "initialize-stalls", false],
+  ["fresh bounded write while initializing", ["--fresh", "--write", "--turn-timeout-ms", "12000"], "initialize-stalls", false],
+  ["broker fallback while initializing", ["--fresh"], "initialize-stalls", false],
+  ["cold resume with a SIGTERM-immune app-server", ["--resume-last"], "initialize-stalls", true],
+  ["cold resume with a stale transport snapshot", ["--resume-last"], "initialize-stalls", true],
+  ["fresh bounded write with a turn ID and stale transport snapshot", ["--fresh", "--write", "--turn-timeout-ms", "12000"], "review-ok", true],
+  ["cold resume with a legacy PID record", ["--resume-last"], "initialize-stalls", true]
+]) {
+  test(`cancel stops the direct worker for a ${mode}`, { skip: IS_WIN, timeout: 35000 }, async (t) => {
+    const repo = seededRepo();
+    const binDir = makeTempDir();
+    const env = buildEnv(binDir);
+    if (args.includes("--resume-last")) {
+      installFakeCodex(binDir);
+      const seed = run(process.execPath, [SCRIPT, "task", "--json", "seed"], { cwd: repo, env, timeout: 15000 });
+      assert.equal(seed.status, 0, seed.stderr);
+    }
+    installFakeCodex(binDir, behavior);
+    const initMarker = path.join(binDir, "initialize-pending");
+    const launchEnv = {
+      ...env,
+      ...(mode.startsWith("broker fallback") ? { CODEX_COMPANION_APP_SERVER_ENDPOINT: `unix:${path.join(binDir, "missing.sock")}` } : {}),
+      ...(behavior === "review-ok" ? { FAKE_CODEX_TURN_DELAY_MS: "60000", FAKE_CODEX_RECORD_INITIALIZE: "1" } : {}),
+      ...(immune ? { FAKE_CODEX_IGNORE_SIGTERM: "1" } : {})
+    };
+    let appServerPid;
+    t.after(() => {
+      if (appServerPid && processCommandLine(appServerPid)?.includes(binDir)) {
+        try { process.kill(appServerPid, "SIGKILL"); } catch {}
+      }
+      run(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) });
+    });
+    const launch = run(process.execPath, [SCRIPT, "task", ...args, "--background", "--json", "work"], { cwd: repo, env: launchEnv });
+    assert.equal(launch.status, 0, launch.stderr);
+    const { jobId } = JSON.parse(launch.stdout);
+    killJobWorkerAfter(t, repo, jobId);
+    if (behavior !== "turn-start-silent") {
+      appServerPid = await waitFor(() => fs.existsSync(initMarker) && Number(fs.readFileSync(initMarker, "utf8")), { timeoutMs: 15000 });
+      assert.equal(isAlive(appServerPid), true, jobDiagnostics(repo, jobId));
+    } else {
+      await waitFor(() => fs.existsSync(path.join(binDir, "turn-start-pending")), { timeoutMs: 15000 });
+    }
+    const pending = behavior === "review-ok"
+      ? await waitFor(() => {
+        const record = readJobRecord(repo, jobId);
+        return record.turnId ? record : null;
+      })
+      : readJobRecord(repo, jobId);
+    assert.equal(pending.status, "running", jobDiagnostics(repo, jobId));
+    assert.equal(Boolean(pending.turnId), behavior === "review-ok", jobDiagnostics(repo, jobId));
+    if (mode.endsWith("legacy PID record")) {
+      writeJobFile(repo, jobId, { ...pending, pidIdentity: undefined });
+      upsertJob(repo, { id: jobId, pidIdentity: undefined });
+    }
+
+    const forbiddenSignal = path.join(binDir, "cancel-attempted-signal");
+    const noSignals = path.join(binDir, "cancel-no-signals.mjs");
+    fs.writeFileSync(noSignals, `import fs from "node:fs";
+import process from "node:process";
+const kill = process.kill;
+process.kill = (pid, signal) => {
+  if (signal === 0) return kill(pid, signal);
+  fs.writeFileSync(${JSON.stringify(forbiddenSignal)}, JSON.stringify({ pid, signal }));
+  throw Object.assign(new Error("cancel CLI tried to signal a process"), { code: "EPERM" });
+};
+`);
+    const nodeArgs = ["--import", noSignals];
+    if (mode.endsWith("stale transport snapshot")) {
+      const preload = path.join(binDir, "stale-index.mjs");
+      fs.writeFileSync(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync;
+let stale = true;
+fs.readFileSync = (file, options) => {
+  const contents = read(file, options);
+  if (stale && file === ${JSON.stringify(path.join(resolveStateDir(repo), "state.json"))}) {
+    stale = false;
+    const state = JSON.parse(contents);
+    state.jobs.find(({ id }) => id === ${JSON.stringify(jobId)}).transport = null;
+    return JSON.stringify(state);
+  }
+  return contents;
+};
+syncBuiltinESMExports();
+`);
+      nodeArgs.push("--import", preload);
+    }
+    const cancel = run(process.execPath, [...nodeArgs, SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env: launchEnv, timeout: 10000 });
+    const diag = `${cancel.stdout}
+${cancel.stderr}
+${jobDiagnostics(repo, jobId)}`;
+    assert.equal(fs.existsSync(forbiddenSignal) ? fs.readFileSync(forbiddenSignal, "utf8") : null, null, diag);
+    assert.equal(cancel.status, 0, diag);
+    assert.equal(pending.transport, "direct", diag);
+    const payload = JSON.parse(cancel.stdout);
+    assert.equal(payload.status, "cancelled", diag);
+    assert.equal(payload.turnInterruptAttempted, false, diag);
+    assert.deepEqual([readJobRecord(repo, jobId).status, readJobRecord(repo, jobId).transport], ["cancelled", "direct"], diag);
+    for (const pid of [pending.pid, appServerPid].filter(Boolean)) {
+      assert.ok(!isAlive(pid) || /<defunct>/.test(processCommandLine(pid) ?? ""), `pid ${pid} still running
+${diag}`);
+    }
+  });
+}
+
+test("retry confirms a direct cancellation when the first exit check was unavailable", { skip: IS_WIN, timeout: 35000 }, async (t) => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  const env = buildEnv(binDir, { FAKE_CODEX_IGNORE_SIGTERM: "1" });
+  installFakeCodex(binDir, "initialize-stalls");
+  const marker = path.join(binDir, "initialize-pending");
+  const launched = run(process.execPath, [SCRIPT, "task", "--fresh", "--write", "--turn-timeout-ms", "12000", "--background", "--json", "work"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  killJobWorkerAfter(t, repo, jobId);
+  t.after(() => {
+    if (!fs.existsSync(marker)) return;
+    const pid = Number(fs.readFileSync(marker, "utf8"));
+    if (processCommandLine(pid)?.includes(binDir)) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+  });
+  const appServerPid = await waitFor(() => fs.existsSync(marker) && Number(fs.readFileSync(marker, "utf8")));
+  const workerPid = readJobRecord(repo, jobId).pid;
+  // The cancel process cannot observe group exit, but its worker can still stop the group.
+  const preload = path.join(binDir, "fail-exit-probe.mjs");
+  fs.writeFileSync(preload, `import childProcess from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const readdirSync = fs.readdirSync;
+fs.readdirSync = (file, options) => {
+  if (file === "/proc") throw new Error("group observation unavailable");
+  return readdirSync(file, options);
+};
+const spawnSync = childProcess.spawnSync;
+childProcess.spawnSync = (file, args, options) => {
+  if (file === "/bin/ps" && args.join(" ") === "-ax -o pid=,pgid=,stat=") {
+    return { status: 1, signal: null, stdout: "", stderr: "" };
+  }
+  return spawnSync(file, args, options);
+};
+syncBuiltinESMExports();
+`);
+  const pending = run(process.execPath, ["--import", preload, SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env, timeout: 10000 });
+  const diag = `${pending.stdout}
+${pending.stderr}
+${jobDiagnostics(repo, jobId)}`;
+  assert.equal(pending.status, 1, diag);
+  assert.equal(JSON.parse(pending.stdout).cancellationPending, true, diag);
+  await waitFor(() => !isAlive(workerPid) || /<defunct>/.test(processCommandLine(workerPid) ?? ""));
+  await waitFor(() => !isAlive(appServerPid) || /<defunct>/.test(processCommandLine(appServerPid) ?? ""));
+  assert.equal(readJobRecord(repo, jobId).directCancelState, "signalled", diag);
+  assert.equal(fs.existsSync(resolveJobPidFile(repo, jobId)), true, diag);
+  const status = run(process.execPath, [SCRIPT, "status", jobId, "--json"], { cwd: repo, env });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).job.status, "cancelled", diag);
+  const retried = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env, timeout: 10000 });
+  assert.equal(retried.status, 0, `${retried.stdout}
+${retried.stderr}
+${jobDiagnostics(repo, jobId)}`);
+  assert.equal(JSON.parse(retried.stdout).status, "cancelled");
+  assert.ok(!isAlive(appServerPid) || /<defunct>/.test(processCommandLine(appServerPid) ?? ""));
+  assert.equal(fs.existsSync(resolveJobPidFile(repo, jobId)), false);
+  assert.equal(readJobRecord(repo, jobId).directCancelState, "confirmed");
+});
+
+test("a dead direct worker without an acknowledgement is failed after its group is empty", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const exited = run(process.execPath, ["-e", ""]);
+  assert.equal(exited.status, 0);
+  const job = {
+    id: "task-unacknowledged-direct-cancel",
+    workspaceRoot: repo,
+    jobClass: "task",
+    status: "running",
+    phase: "starting",
+    transport: "direct",
+    background: true,
+    pid: exited.pid
+  };
+  writeJobFile(repo, job.id, {
+    ...job,
+    directCancelCapable: true,
+    ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {}),
+    directCancelState: "requested"
+  });
+  upsertJob(repo, job);
+
+  const result = run(process.execPath, [SCRIPT, "status", job.id, "--json"], { cwd: repo, timeout: 10000 });
+  const diag = `${result.stdout}\n${result.stderr}\n${jobDiagnostics(repo, job.id)}`;
+  assert.equal(result.status, 0, diag);
+  assert.equal(JSON.parse(result.stdout).job.status, "failed", diag);
+  assert.match(readJobRecord(repo, job.id).errorMessage, /did not acknowledge cancellation/, diag);
+});
+
+test("a reused direct worker PID with an empty original group is failed without signalling it", { skip: IS_WIN }, async (t) => {
+  const repo = seededRepo();
+  const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  t.after(() => unrelated.kill());
+  const job = {
+    id: "task-reused-direct-cancel",
+    workspaceRoot: repo,
+    jobClass: "task",
+    status: "running",
+    phase: "starting",
+    transport: "direct",
+    background: true,
+    pid: unrelated.pid,
+    pidIdentity: "earlier-worker-identity"
+  };
+  assert.ok(getProcessIdentity(unrelated.pid));
+  writeJobFile(repo, job.id, {
+    ...job,
+    directCancelCapable: true,
+    ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {}),
+    directCancelState: "requested"
+  });
+  upsertJob(repo, job);
+
+  const result = run(process.execPath, [SCRIPT, "status", job.id, "--json"], { cwd: repo, timeout: 10000 });
+  const diag = `${result.stdout}\n${result.stderr}\n${jobDiagnostics(repo, job.id)}`;
+  assert.equal(result.status, 0, diag);
+  assert.equal(JSON.parse(result.stdout).job.status, "failed", diag);
+  assert.match(readJobRecord(repo, job.id).errorMessage, /did not acknowledge cancellation/, diag);
+  assert.equal(isAlive(unrelated.pid), true, diag);
+});
+
+test("a mismatched Linux PID namespace preserves direct cancellation state", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  const preload = path.join(binDir, "linux-namespace.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+    Object.defineProperty(process, "platform", { value: "linux" });
+    const readFileSync = fs.readFileSync;
+    const statSync = fs.statSync;
+    fs.readFileSync = (file, options) => {
+      if (file === "/proc/self/status") {
+        const observed = process.env.TEST_OUTER_PROCFS === "1" ? process.pid + " " + process.pid : process.pid;
+        return "NSpid: " + observed + "\\n";
+      }
+      if (file === "/proc/sys/kernel/random/boot_id") return "23840bf2-a692-4bc7-8cb7-a50aefabade8";
+      return readFileSync(file, options);
+    };
+    fs.statSync = (file, options) => file === "/proc/self/ns/pid" ? { dev: 4n, ino: 404n } : statSync(file, options);
+  `);
+  const job = {
+    id: "task-foreign-namespace",
+    workspaceRoot: repo,
+    jobClass: "task",
+    status: "running",
+    phase: "starting",
+    transport: "direct",
+    background: true,
+    pid: 2147483647,
+    directCancelCapable: true,
+    workerPidNamespace: "a".repeat(64)
+  };
+  writeJobFile(repo, job.id, job);
+  upsertJob(repo, job);
+  const cancel = run(process.execPath, ["--import", preload, SCRIPT, "cancel", job.id, "--json"], { cwd: repo });
+  assert.equal(cancel.status, 1, cancel.stderr);
+  assert.equal(JSON.parse(cancel.stdout).reason, "worker-namespace-unverified", cancel.stdout);
+  assert.equal(readJobRecord(repo, job.id).directCancelState, undefined);
+
+  writeJobFile(repo, job.id, { ...job, directCancelState: "signalled" });
+  const status = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).job.status, "running", status.stdout);
+  assert.equal(readJobRecord(repo, job.id).directCancelState, "signalled");
+
+  const starting = { ...job, transport: null };
+  writeJobFile(repo, job.id, starting);
+  upsertJob(repo, starting);
+  const beforeTransport = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
+  assert.equal(beforeTransport.status, 0, beforeTransport.stderr);
+  assert.equal(JSON.parse(beforeTransport.stdout).job.status, "running", beforeTransport.stdout);
+
+  fs.rmSync(resolveJobFile(repo, job.id));
+  const indexOnly = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
+  assert.equal(indexOnly.status, 0, indexOnly.stderr);
+  assert.equal(JSON.parse(indexOnly.stdout).job.status, "running", indexOnly.stdout);
+
+  const sameNamespace = {
+    ...job,
+    pid: process.pid,
+    workerPidNamespace: createHash("sha256").update("23840bf2-a692-4bc7-8cb7-a50aefabade8:4:404").digest("hex")
+  };
+  writeJobFile(repo, job.id, sameNamespace);
+  upsertJob(repo, sameNamespace);
+  const outerProcfs = run(process.execPath, ["--import", preload, SCRIPT, "cancel", job.id, "--json"], {
+    cwd: repo,
+    env: { ...process.env, TEST_OUTER_PROCFS: "1" }
+  });
+  assert.equal(outerProcfs.status, 1, outerProcfs.stderr);
+  assert.equal(JSON.parse(outerProcfs.stdout).reason, "worker-namespace-unverified", outerProcfs.stdout);
+  assert.equal(readJobRecord(repo, job.id).directCancelState, undefined);
+});
+
+test("an unverified Linux procfs mount does not block ordinary dead or abandoned queued job cleanup", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const preload = path.join(makeTempDir(), "unverified-linux-procfs.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+    Object.defineProperty(process, "platform", { value: "linux" });
+    const readFileSync = fs.readFileSync;
+    fs.readFileSync = (file, options) => file === "/proc/self/status"
+      ? "NSpid: 20 21\\n"
+      : readFileSync(file, options);
+  `);
+  const jobs = [
+    { id: "task-ordinary-dead", status: "running", transport: "direct", background: true, pid: 2147483647, workerPidNamespace: null },
+    { id: "task-abandoned-queued", status: "queued", createdAt: "2000-01-01T00:00:00.000Z" }
+  ];
+  for (const job of jobs) {
+    writeJobFile(repo, job.id, job);
+    upsertJob(repo, job);
+    const result = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).job.status, "failed", result.stdout);
+  }
+});
+
+test("a legacy direct worker tells the caller to finish it in the old session", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const job = {
+    id: "task-legacy-direct-cancel", status: "running", transport: "direct", background: true,
+    pid: process.pid, pidIdentity: getProcessIdentity(process.pid)
+  };
+  writeJobFile(repo, job.id, job);
+  upsertJob(repo, job);
+  const result = run(process.execPath, [SCRIPT, "cancel", job.id], { cwd: repo });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /session or plugin version that started it/);
+  assert.equal(readJobRecord(repo, job.id).status, "running");
+});
+
+test("cancel leaves an active foreground direct job to its own session", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const job = {
+    id: "task-foreground-direct-cancel", status: "running", transport: "direct",
+    pid: process.pid, pidIdentity: getProcessIdentity(process.pid)
+  };
+  writeJobFile(repo, job.id, job);
+  upsertJob(repo, job);
+  const preload = path.join(makeTempDir(), "no-foreground-signals.mjs");
+  fs.writeFileSync(preload, `const kill = process.kill;
+    process.kill = (pid, signal) => {
+      if (signal !== 0) throw new Error("unexpected signal");
+      return kill(pid, signal);
+    };
+  `);
+  const result = run(process.execPath, ["--import", preload, SCRIPT, "cancel", job.id], { cwd: repo });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /Ctrl-C/);
+  assert.equal(readJobRecord(repo, job.id).status, "running");
+});
+
+test("an empty group scan stays pending when the kernel still sees the group", { skip: IS_WIN }, () => {
+  const repo = seededRepo();
+  const job = {
+    id: "task-group-still-present", status: "running", transport: "direct", background: true,
+    pid: 2147483647, directCancelCapable: true, directCancelState: "signalled",
+    ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {})
+  };
+  writeJobFile(repo, job.id, job);
+  upsertJob(repo, job);
+  const preload = path.join(makeTempDir(), "kernel-group-exists.mjs");
+  fs.writeFileSync(preload, `const kill = process.kill;
+    process.kill = (pid, signal) => {
+      if (signal !== 0) throw new Error("unexpected signal");
+      return pid === -2147483647 ? true : kill(pid, signal);
+    };
+  `);
+  const result = run(process.execPath, ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).job.status, "running", result.stdout);
+  assert.equal(readJobRecord(repo, job.id).directCancelState, "signalled");
+});
+
+test("cancel preserves a completed task result", () => {
+  const repo = seededRepo();
+  const job = {
+    id: "task-completed-before-cancel",
+    workspaceRoot: repo,
+    jobClass: "task",
+    status: "completed",
+    phase: "done",
+    result: { rawOutput: "completed before cancellation" }
+  };
+  writeJobFile(repo, job.id, job);
+  upsertJob(repo, job);
+
+  const cancel = run(process.execPath, [SCRIPT, "cancel", job.id, "--json"], { cwd: repo });
+  assert.equal(cancel.status, 1, jobDiagnostics(repo, job.id));
+  assert.match(cancel.stderr, /No (?:active )?job found/);
+  assert.deepEqual(readJobRecord(repo, job.id), job);
 });
 
 test("cancelling an awaited job ends the await with exit 1 and leaves a readable result", async () => {
@@ -916,6 +1381,15 @@ test("two background reviews at once keep their records apart; cancelling the di
   assert.match(done.rendered, /Reviewed uncommitted changes/);
 });
 
+function readFakeStateWhileWriting(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+    return null;
+  }
+}
+
 test("cancel stays pending while a running review has no confirmed turn ID", { skip: IS_WIN, timeout: 30000 }, async (t) => {
   const repo = seededRepo();
   fs.writeFileSync(path.join(repo, "README.md"), "changed");
@@ -928,7 +1402,7 @@ test("cancel stays pending while a running review has no confirmed turn ID", { s
   const { jobId } = JSON.parse(launched.stdout);
   killJobWorkerAfter(t, repo, jobId);
   const marker = path.join(binDir, "fake-codex-state.json");
-  await waitFor(() => fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, "utf8")).reviewStartPending);
+  await waitFor(() => readFakeStateWhileWriting(marker)?.reviewStartPending);
   const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env });
   assert.equal(cancel.status, 1, `${cancel.stdout} ${cancel.stderr}`);
   assert.equal(JSON.parse(cancel.stdout).cancellationPending, true);
@@ -947,7 +1421,7 @@ test("cancel preserves a review timeout when the broker never confirms turn comp
   assert.equal(launched.status, 0, launched.stderr);
   const { jobId } = JSON.parse(launched.stdout);
   killJobWorkerAfter(t, repo, jobId);
-  await waitFor(() => fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, "utf8")).lastInterrupt);
+  await waitFor(() => readFakeStateWhileWriting(marker)?.lastInterrupt);
   const cancel = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env });
   assert.equal(cancel.status, 1, jobDiagnostics(repo, jobId));
   assert.equal(JSON.parse(cancel.stdout).cancellationPending, true);
@@ -973,7 +1447,7 @@ test("cancel stops a direct worker while its review start is pending", { skip: I
   await waitFor(() => readJobRecord(repo, shared)?.turnId);
   installFakeCodex(binDir, "review-start-silent");
   const direct = launch();
-  await waitFor(() => JSON.parse(fs.readFileSync(marker, "utf8")).reviewStartPending);
+  await waitFor(() => readFakeStateWhileWriting(marker)?.reviewStartPending);
   const cancel = run(process.execPath, [SCRIPT, "cancel", direct, "--json"], { cwd: repo, env });
   assert.equal(cancel.status, 0, jobDiagnostics(repo, direct));
   assert.equal(JSON.parse(cancel.stdout).status, "cancelled");

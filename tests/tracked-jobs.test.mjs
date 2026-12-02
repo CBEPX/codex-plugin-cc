@@ -3,11 +3,12 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { makeTempDir, run } from "./helpers.mjs";
-import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
-import { createJobProgressUpdater, reapDeadJobs, resetWin32ProbeMemo, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+import { getLinuxPidNamespaceIdentity, getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
+import { createJobProgressUpdater, markJobDead, reapDeadJobs, resetWin32ProbeMemo, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 import {
   listJobs,
   readJobFile,
@@ -42,6 +43,96 @@ function spawnDeadPid() {
 }
 
 test.beforeEach(() => resetWin32ProbeMemo());
+
+test("a stale reaper snapshot preserves an acknowledged direct cancellation for retry", { skip: process.platform === "win32" }, async (t) => {
+  const workspace = makeTempDir();
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  const exited = once(child, "exit");
+  t.after(async () => { child.kill(); await exited; });
+  const job = { id: "job-stale-direct-cancel", status: "running", transport: "direct", background: true, pid: child.pid };
+  seedJob(workspace, job);
+  const stale = listJobs(workspace)[0];
+  writeJobFile(workspace, job.id, {
+    ...job,
+    directCancelCapable: true,
+    ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {}),
+    directCancelState: "signalled"
+  });
+
+  assert.equal(markJobDead(workspace, stale, "worker exited").status, "running");
+  assert.equal(readJobFile(resolveJobFile(workspace, job.id)).directCancelState, "signalled");
+  assert.equal(listJobs(workspace)[0].status, "running");
+});
+
+for (const lockBlocked of [true, false]) {
+  const condition = lockBlocked ? "the state lock is unavailable" : "the index still records a brokered worker";
+  test(`the worker sends no signal when ${condition}`, { skip: process.platform === "win32" }, async () => {
+    const workspace = makeTempDir();
+    const output = path.join(workspace, "signals.json");
+    const stateUrl = new URL("./state.mjs", TRACKED_JOBS_URL).href;
+    const script = `
+      import fs from "node:fs";
+      import { watchDirectWorkerCancel } from ${JSON.stringify(TRACKED_JOBS_URL)};
+      import { STATE_LOCK_TIMEOUT_CODE, upsertJob, writeJobFile } from ${JSON.stringify(stateUrl)};
+      import { getLinuxPidNamespaceIdentity } from ${JSON.stringify(new URL("./process.mjs", TRACKED_JOBS_URL).href)};
+      const workspace = ${JSON.stringify(workspace)};
+      const job = {
+        id: "job-locked-direct-cancel", status: "running", background: true, transport: "direct", pid: process.pid,
+        directCancelCapable: true, ...(process.platform === "linux" ? { workerPidNamespace: getLinuxPidNamespaceIdentity() } : {}),
+        directCancelState: "requested"
+      };
+      writeJobFile(workspace, job.id, job);
+      upsertJob(workspace, { ...job, transport: ${lockBlocked} ? "direct" : "broker" });
+      const mkdirSync = fs.mkdirSync;
+      const signals = [];
+      let attempts = 0;
+      fs.mkdirSync = (dir, options) => {
+        if (String(dir).endsWith("state.lock.d")) {
+          attempts++;
+          if (${lockBlocked}) throw Object.assign(new Error("state lock unavailable"), { code: STATE_LOCK_TIMEOUT_CODE });
+        }
+        return mkdirSync(dir, options);
+      };
+      process.kill = (pid, signal) => signals.push([pid, signal]);
+      process.on("uncaughtException", (error) => {
+        if (error.code !== STATE_LOCK_TIMEOUT_CODE) throw error;
+      });
+      const watcher = watchDirectWorkerCancel(workspace, job.id);
+      setTimeout(() => {
+        clearInterval(watcher);
+        fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({ signals, attempts }));
+      }, 750);
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { detached: true, stdio: "ignore" });
+    assert.deepEqual(await once(child, "exit"), [0, null]);
+    const result = JSON.parse(fs.readFileSync(output, "utf8"));
+    assert.ok(result.attempts > 0);
+    assert.deepEqual(result.signals, []);
+  });
+}
+
+test("the direct cancellation watcher retries a transient job-file read failure", { skip: process.platform === "win32" }, () => {
+  const workspace = makeTempDir();
+  const job = { id: "job-watcher-read-failure", status: "running", background: true };
+  seedJob(workspace, job);
+  const script = `
+    import fs from "node:fs";
+    import { watchDirectWorkerCancel } from ${JSON.stringify(TRACKED_JOBS_URL)};
+    const readFileSync = fs.readFileSync;
+    let attempts = 0;
+    fs.readFileSync = (file, options) => {
+      if (file === ${JSON.stringify(resolveJobFile(workspace, job.id))} && ++attempts === 1) {
+        throw Object.assign(new Error("job file temporarily unavailable"), { code: "ENOENT" });
+      }
+      return readFileSync(file, options);
+    };
+    const watcher = watchDirectWorkerCancel(${JSON.stringify(workspace)}, ${JSON.stringify(job.id)});
+    setTimeout(() => { clearInterval(watcher); process.stdout.write(String(attempts)); }, 900);
+  `;
+  const result = run(process.execPath, ["--input-type=module", "-e", script]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(Number(result.stdout) >= 2, result.stdout);
+});
 
 test("reapDeadJobs marks a running job with a dead pid as failed", () => {
   const workspace = makeTempDir();
@@ -456,6 +547,22 @@ test("runTrackedJob keeps the transport the turn/started patch recorded on the f
   seedJob(workspace, bare);
   await runTrackedJob(bare, async () => ({ exitStatus: 0, payload: {}, rendered: "ok\n", summary: "ok" }));
   assert.equal(readJobFile(resolveJobFile(workspace, bare.id)).transport ?? null, null);
+});
+
+test("late direct transport progress preserves the terminal result and phase", async () => {
+  const workspace = makeTempDir();
+  const job = { id: "job-late-progress", status: "queued", workspaceRoot: workspace };
+  seedJob(workspace, job);
+  const onProgress = createJobProgressUpdater(workspace, job.id);
+  await runTrackedJob(job, async () => ({ exitStatus: 0, payload: {}, rendered: "result", summary: "ok" }));
+  const files = () => ({
+    stored: readJobFile(resolveJobFile(workspace, job.id)),
+    indexed: listJobs(workspace).find((entry) => entry.id === job.id)
+  });
+  const result = files();
+  assert.equal(result.stored.status, "completed");
+  onProgress({ message: "Starting direct Codex app-server.", phase: "starting", transport: "direct" });
+  assert.deepEqual(files(), result);
 });
 
 // A live pid is not proof of a live worker: the OS may have handed the number to

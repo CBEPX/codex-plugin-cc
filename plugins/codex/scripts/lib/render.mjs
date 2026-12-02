@@ -521,20 +521,28 @@ export function looksLikeVerificationCommand(command) {
   );
 }
 
-// Pending cancel, rendered once for the three sinks. On posix `survivors` is
-// always [] and `reason` is v1.4.0's, so json/text/logLine are byte-identical
-// to v1.4.0 there; only win32 adds a survivors suffix and a stderr diagnostic.
+// Render pending cancellation once for stdout, stderr and the job log.
 export function renderCancelPending(decision, pid, jobId) {
   const survivors = decision.survivors ?? [];
   // A brokered job may have no pid to name (its worker was never signalled).
-  const pending = `cancellation not confirmed: worker ${pid == null ? "" : `pid ${pid} `}left running (${decision.reason})`;
+  const pending = decision.directGroup
+    ? `cancellation not confirmed: worker group ${pid} (${decision.reason})`
+    : `cancellation not confirmed: worker ${pid == null ? "" : `pid ${pid} `}left running (${decision.reason})`;
   const survivorText = survivors.map((s) => `${s.pid}:${s.identity ?? "unknown"}`).join(" ");
   const suffix = survivors.length > 0
     ? ` worker tree survivors: ${survivorText}`
     : decision.reason === "kill-failed" ? " (unverified)" : "";
   // The root exited but part of its tree did not: nothing "waits for the worker".
   const rootGone = survivors.length > 0 && decision.rootAlive === false;
-  const tail = decision.status === "failed"
+  const tail = decision.reason === "legacy-direct-worker"
+    ? "Finish the job from the session or plugin version that started it."
+    : decision.reason === "foreground-direct-worker"
+    ? "Use Ctrl-C in the foreground session that started the job."
+    : decision.reason === "worker-namespace-unverified"
+    ? "Retry cancel from the worker's host and PID namespace."
+    : decision.directGroup
+    ? "the job stays running. Retry cancel to verify the worker and app-server have exited."
+    : decision.status === "failed"
     ? "the shared runtime has not confirmed that the turn ended. The recorded job remains failed."
     : rootGone
     ? `worker pid ${pid} exited but part of its tree is still running (survivors: ${survivorText}); the job stays running until the reaper judges it.`
@@ -546,7 +554,7 @@ export function renderCancelPending(decision, pid, jobId) {
   const introduction = decision.interruptAttempted === false ? "No turn interrupt was sent; " : "The turn interrupt was sent; ";
   return {
     json: { jobId, status: decision.status ?? "running", cancellationPending: true, reason: decision.reason, ...(survivors.length > 0 ? { survivors } : {}) },
-    text: `${pending}\n${introduction}${tail} Re-run cancel or wait for result.\n`,
+    text: `${pending}\n${introduction}${tail}${decision.directGroup ? "" : " Re-run cancel or wait for result."}\n`,
     logLine: `${pending}${suffix}`,
     diagnostic: survivors.length > 0 ? `[codex] worker tree survivors: ${survivorText}\n` : null,
   };

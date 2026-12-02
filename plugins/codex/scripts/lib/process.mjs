@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -681,6 +682,165 @@ export function terminateRecordedProcess(pid, options = {}) {
     }
   }
   return { ...(outcome && typeof outcome === "object" ? outcome : { attempted: true, delivered: true }), reason };
+}
+
+// Inspect a POSIX group without signalling any of its recorded PIDs.
+function linuxProcessGroup(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const processId = stat.slice(0, stat.indexOf(" "));
+    const [state, , groupId, sessionId] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (!state || !/^[1-9]\d*$/.test(processId) || !/^\d+$/.test(groupId ?? "") || !/^\d+$/.test(sessionId ?? "")) {
+      throw new Error("Cannot read the process group from /proc.");
+    }
+    return { pid: Number(processId), state, groupId: Number(groupId), sessionId: Number(sessionId) };
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ESRCH") {
+      return null;
+    }
+    throw error;
+  }
+}
+
+function liveLinuxGroupMembers(groupId) {
+  try {
+    const deadline = Date.now() + 500;
+    const members = [];
+    for (const entry of fs.readdirSync("/proc")) {
+      if (Date.now() >= deadline) {
+        return null;
+      }
+      if (/^[1-9]\d*$/.test(entry)) {
+        const record = linuxProcessGroup(entry);
+        if (record?.groupId === groupId && !/^[ZX]/.test(record.state)) {
+          members.push(Number(entry));
+        }
+      }
+    }
+    return members;
+  } catch {
+    return null;
+  }
+}
+
+export function getLinuxPidNamespaceIdentity() {
+  if (process.platform !== "linux") return null;
+  try {
+    const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const { dev, ino } = fs.statSync("/proc/self/ns/pid", { bigint: true });
+    if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(bootId) || ino <= 0n) return null;
+    return createHash("sha256").update(`${bootId}:${dev}:${ino}`).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+export function linuxProcfsMatchesPidNamespace() {
+  try {
+    const status = fs.readFileSync("/proc/self/status", "utf8");
+    const local = /^NSpid:[ \t]+([1-9]\d*)[ \t]*$/m.exec(status);
+    return Number(local?.[1]) === process.pid;
+  } catch {
+    return false;
+  }
+}
+
+export function livePosixGroupMembers(groupId) {
+  if (process.platform === "linux") {
+    // The scan sees IDs in the procfs mount's namespace.
+    return linuxProcfsMatchesPidNamespace() ? liveLinuxGroupMembers(groupId) : null;
+  }
+  const result = runCommand("/bin/ps", ["-ax", "-o", "pid=,pgid=,stat="], {
+    timeoutMs: 500,
+    env: { ...process.env, LC_ALL: "C" }
+  });
+  if (result.error || result.status !== 0 || !result.stdout.trim()) {
+    return null;
+  }
+  const members = [];
+  for (const line of result.stdout.trim().split("\n")) {
+    const row = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
+    if (!row) {
+      return null;
+    }
+    if (Number(row[2]) === groupId && !/^[ZX]/.test(row[3])) {
+      members.push(Number(row[1]));
+    }
+  }
+  return members;
+}
+
+export function isPosixGroupGone(groupId) {
+  if (process.platform === "win32" || !Number.isInteger(groupId) || groupId <= 1) return false;
+  try {
+    process.kill(-groupId, 0);
+    return false;
+  } catch (error) {
+    return error?.code === "ESRCH";
+  }
+}
+
+export function isPosixWorkerGone(pid, expectedIdentity) {
+  if (isPidAlive(pid) === false) return true;
+  if (expectedIdentity) {
+    const identity = getProcessIdentity(pid, {
+      timeoutMs: 200,
+      runCommandImpl: (_command, args, options) => runCommand("/bin/ps", args, options)
+    });
+    if (identity && identity !== expectedIdentity) return true;
+  }
+  if (process.platform === "linux") {
+    try {
+      const record = linuxProcessGroup(pid);
+      return record ? /^[ZX]/.test(record.state) : isPidAlive(pid) === false;
+    } catch {
+      return false;
+    }
+  }
+  const command = runCommand("/bin/ps", ["-o", "stat=", "-p", String(pid)], { timeoutMs: 200 });
+  return !command.error && command.status === 0 && /^[ZX]/.test(command.stdout.trim());
+}
+
+function isDetachedPosixLeader() {
+  const pid = process.pid;
+  if (process.platform === "linux") {
+    try {
+      // The procfs mount may use a different PID namespace than process.pid.
+      const owner = linuxProcessGroup("self");
+      return owner !== null && owner.pid === owner.groupId && owner.pid === owner.sessionId;
+    } catch {
+      return false;
+    }
+  }
+  const command = runCommand("/bin/ps", ["-o", "pgid=,stat=", "-p", String(pid)], { timeoutMs: 200 });
+  if (command.error || command.status !== 0) return false;
+  const [group, status] = command.stdout.trim().split(/\s+/);
+  return Number(group) === pid && status?.includes("s");
+}
+
+// Only a detached group leader may do this. That leader cannot leave its own
+// group while alive, and kill(0, ...) selects its current group in the kernel.
+export function terminateOwnPosixGroup(dispatch) {
+  if (process.platform === "win32" || !isDetachedPosixLeader()) return;
+
+  const ignoreTerm = () => {};
+  process.on("SIGTERM", ignoreTerm);
+  let termSent = false;
+  try {
+    dispatch(() => {
+      process.kill(0, "SIGTERM");
+      termSent = true;
+    });
+  } finally {
+    try {
+      if (termSent) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+        process.kill(0, "SIGKILL");
+      }
+    } finally {
+      process.off("SIGTERM", ignoreTerm);
+    }
+  }
 }
 
 // True when the PID is running, false when it is provably gone (ESRCH), null

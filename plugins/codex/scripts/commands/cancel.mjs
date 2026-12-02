@@ -4,7 +4,7 @@ import { maybePrintCommandHelp, outputCommandResult, parseCommandInput, resolveC
 import { interruptAppServerTurn, TURN_INTERRUPT_ACK_MS } from "../lib/codex.mjs";
 import { isTerminalRecord } from "../lib/job-status.mjs";
 import { isPidAlive, terminateRecordedProcess, workerCommandLine } from "../lib/process.mjs";
-import { nowIso, readStoredJob, resolveJobPid, withStateLock } from "../lib/state.mjs";
+import { listJobs, nowIso, readStoredJob, resolveJobPid, withStateLock, writeJobFile } from "../lib/state.mjs";
 import {
   brokerExclusion,
   brokerPresence,
@@ -14,7 +14,7 @@ import {
   isWorkerTerminalRecord,
   resolveCancelableJob
 } from "../lib/job-control.mjs";
-import { appendLogLine } from "../lib/tracked-jobs.mjs";
+import { appendLogLine, directCancelRefusal, reconcileDirectCancel } from "../lib/tracked-jobs.mjs";
 import { emitCancelPending, renderCancelReport } from "../lib/render.mjs";
 
 export async function handleCancel(argv) {
@@ -28,21 +28,73 @@ export async function handleCancel(argv) {
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
-  const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
-  const existing = readStoredJob(workspaceRoot, job.id) ?? {};
-  const threadId = existing.threadId ?? job.threadId ?? null;
-  const turnId = existing.turnId ?? job.turnId ?? null;
-  // A direct worker owns its app-server: a second client cannot reach it (it
-  // would start a codex of its own), and the kill below takes it down.
-  // Defense in depth: the updater patches the index under the state lock, then
-  // the file outside it (the index leads by one write); a file that says direct while
-  // the index does not is forged or torn, and the brokered path (no kill
-  // without the turn's end) is the safe one.
-  const direct = existing.transport === "direct" && job.transport === "direct";
+  const { workspaceRoot, job: selected } = resolveCancelableJob(cwd, reference, { env: process.env });
 
-  const interrupt = direct
-    ? { attempted: false, interrupted: false, transport: "direct", detail: "direct transport: the kill stops the worker's own app-server" }
-    : await interruptAppServerTurn(cwd, { threadId, turnId });
+  // Progress can publish a direct fallback between selection and cancellation.
+  // Read both ownership records under the same lock as publication and spawn
+  // before deciding whether a shared interrupt is safe.
+  const route = withStateLock(workspaceRoot, () => {
+    const current = readStoredJob(workspaceRoot, selected.id);
+    const indexed = listJobs(workspaceRoot).find(({ id }) => id === selected.id);
+    const job = indexed ?? selected;
+    const existing = current ?? {};
+    const threadId = current?.threadId ?? job.threadId ?? null;
+    const turnId = current?.turnId ?? job.turnId ?? null;
+    const { pid, identity } = resolveJobPid(workspaceRoot, job);
+    const noInterrupt = { attempted: false, interrupted: false };
+    if (process.platform !== "win32" &&
+      (indexed?.transport === "direct" || (current?.transport === "direct" && indexed?.transport !== "broker"))) {
+      const direct = { job, existing, pid, identity, interrupt: noInterrupt };
+      if (isTerminalRecord(current)) return { ...direct, directDecision: { stored: current } };
+      if (job.background !== true && current?.background !== true) {
+        return { ...direct, directDecision: { pending: true, reason: "foreground-direct-worker" } };
+      }
+      // A partial publication is insufficient to route to either the direct
+      // worker or the shared broker. The worker can only accept its own job.
+      if (!pid || current?.pid !== pid || current.transport !== "direct" || indexed?.transport !== "direct") {
+        return { ...direct, directDecision: { pending: true, reason: "identity-unavailable" } };
+      }
+      const refusal = directCancelRefusal(current);
+      if (refusal) return { ...direct, directDecision: { pending: true, reason: refusal } };
+      if (!current.directCancelState) {
+        writeJobFile(workspaceRoot, job.id, { ...current, directCancelState: "requested" });
+      }
+      return { ...direct, requestDirect: true };
+    }
+    if (current?.transport === "direct" && indexed?.transport === "direct") {
+      finishCancel({ workspaceRoot, job, existing, pid, identity, interrupt: noInterrupt, options });
+      return null;
+    }
+
+    if ((!turnId || !threadId) && (!job.jobClass || job.jobClass === "review" || job.jobClass === "task")) {
+      if (current?.turnCompletionConfirmed !== false && isTerminalRecord(current)) {
+        finishCancel({ workspaceRoot, job, existing, pid: null, identity: null, interrupt: noInterrupt, options });
+        return null;
+      }
+      // Older workers may dispatch before recording their transport.
+      const startUnconfirmed = [current, indexed].some((record) =>
+        record?.status === "running" &&
+        (job.jobClass === "review" || record.transport === "broker" || record.phase === "starting")
+      );
+      if (startUnconfirmed || current?.turnCompletionConfirmed === false) {
+        emitCancelPending({ pending: true, reason: "turn-not-interrupted", interruptAttempted: false, status: current?.status ?? indexed?.status, survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
+        process.exitCode = 1;
+        return null;
+      }
+      finishCancel({ workspaceRoot, job, existing, pid, identity, interrupt: noInterrupt, options });
+      return null;
+    }
+    return { job, existing, threadId, turnId };
+  });
+  if (!route) return;
+  if (route.requestDirect || route.directDecision) {
+    const directDecision = route.directDecision ?? await waitForDirectCancel(workspaceRoot, route.job.id);
+    finishCancel({ ...route, workspaceRoot, directDecision, options });
+    return;
+  }
+  const { job, existing, threadId, turnId } = route;
+
+  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,
@@ -59,9 +111,9 @@ export async function handleCancel(argv) {
   // ends the wait; polled outside the state lock, which the worker's own
   // terminal write takes. A record that is already terminal ends it at once,
   // whether or not the interrupt was acknowledged (a zero window reads once).
-  // No turn recorded → nothing to wait for (v1.4.1 path).
+  // Without a turn ID, check whether a worker can be starting a shared turn.
   let turnEnded = false;
-  if (!direct && turnId) {
+  if (turnId) {
     const stored = await waitForTerminalRecord(workspaceRoot, job.id, interrupt.interrupted ? TURN_INTERRUPT_ACK_MS : 0);
     if (!stored || (job.jobClass === "review" && stored.turnCompletionConfirmed === false)) {
       emitCancelPending({ pending: true, reason: "turn-not-interrupted", interruptAttempted: interrupt.attempted, status: stored?.status, survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
@@ -76,21 +128,6 @@ export async function handleCancel(argv) {
     turnEnded = interrupt.interrupted && interrupt.transport === "broker" && isWorkerTerminalRecord(stored);
     pid = null;
     identity = null;
-  }
-  if (!direct && !turnId && job.jobClass === "review") {
-    return withStateLock(workspaceRoot, () => {
-      const current = readStoredJob(workspaceRoot, job.id);
-      if (current?.status === "running" || current?.turnCompletionConfirmed === false) {
-        emitCancelPending({ pending: true, reason: "turn-not-interrupted", interruptAttempted: interrupt.attempted, status: current.status, survivors: [] }, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
-        process.exitCode = 1;
-        return;
-      }
-      if (isTerminalRecord(current)) {
-        pid = null;
-        identity = null;
-      }
-      finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded, options });
-    });
   }
   // win32: the broker read, the kill and the record write share one state lock.
   // A broker saves its starting record under the same lock before it spawns, so
@@ -120,31 +157,60 @@ async function waitForTerminalRecord(workspaceRoot, jobId, timeoutMs) {
 
 const WIN32_CANCEL_KILL_MS = 4000;
 
-function finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded = false, options }) {
+const DIRECT_CANCEL_WAIT_MS = 2500;
+
+async function waitForDirectCancel(workspaceRoot, jobId) {
+  const deadline = performance.now() + DIRECT_CANCEL_WAIT_MS;
+  for (;;) {
+    const stored = reconcileDirectCancel(workspaceRoot, jobId, Math.max(0, Math.min(250, deadline - performance.now())));
+    if (stored) return { stored };
+    if (performance.now() >= deadline) return { pending: true, reason: "unverified", survivors: [] };
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+function stopWorker(workspaceRoot, jobId, pid, identity) {
   const win32 = process.platform === "win32";
   const broker = win32 ? brokerPresence(workspaceRoot) : null;
   const exclude = brokerExclusion(broker);
   // A broker record without a win32 identity (a starting one included) cannot be
-  // excluded safely: refuse rather than risk killing the shared broker under the worker.
+  // excluded safely.
   const kill = broker && exclude === null
     ? { attempted: false, delivered: false, reason: "identity-unavailable" }
-    : terminateRecordedProcess(pid, { identity, commandLineMatch: workerCommandLine(job.id), exclude: exclude ?? [], ...(win32 ? { timeoutMs: WIN32_CANCEL_KILL_MS } : {}) });
-  // A worker we may not signal, or whose signal reached nothing, but that is
-  // still alive is not cancelled: the job stays running, and the sidecar stays
-  // so a later cancel or the reaper can still find it.
-  // win32, the root was gone before the kill (241): only the worker's own terminal
-  // record, read under the kill's lock, proves its tree closed.
-  const workerProved = win32 && kill.reason === "process-missing" && isWorkerProvedRecord(readStoredJob(workspaceRoot, job.id));
-  const decision = cancelDecision({ pid, kill, alive: isPidAlive(pid), workerProved });
+    : terminateRecordedProcess(pid, { identity, commandLineMatch: workerCommandLine(jobId), exclude: exclude ?? [], ...(win32 ? { timeoutMs: WIN32_CANCEL_KILL_MS } : {}) });
+  const goneClean = win32 && kill.reason === "process-missing";
+  const workerProved = goneClean && isWorkerProvedRecord(readStoredJob(workspaceRoot, jobId));
+  return {
+    ...cancelDecision({ pid, kill, alive: isPidAlive(pid), workerProved }),
+    causedByCancel: kill.attempted === true && kill.delivered === true,
+    leftRunning: pid && !kill.attempted && !goneClean ? `worker pid ${pid} left running: ${kill.reason}` : null
+  };
+}
+
+function finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, turnEnded = false, directDecision, options }) {
+  const decision = directDecision
+    ? { ...directDecision, directGroup: true, interruptAttempted: false }
+    : stopWorker(workspaceRoot, job.id, pid, identity);
   if (decision.pending) {
     emitCancelPending(decision, pid, job.id, { json: options.json, appendLog: (line) => appendLogLine(job.logFile, line) });
     process.exitCode = 1;
     return;
   }
-  // win32: a root proven gone with no orphans was not left running.
-  const goneClean = win32 && kill.reason === "process-missing";
-  const leftRunning = pid && !kill.attempted && !goneClean ? `worker pid ${pid} left running: ${kill.reason}` : null;
-
+  if (directDecision) {
+    const stored = directDecision.stored;
+    if (stored.directCancelState === "unconfirmed") process.exitCode = 1;
+    outputCommandResult({
+      jobId: job.id,
+      title: job.title,
+      status: stored.status,
+      cancellationPending: false,
+      turnInterruptAttempted: false,
+      turnInterrupted: false,
+      workerLeftRunning: null
+    }, stored.status === "cancelled" ? renderCancelReport(stored) : `Job ${job.id} finished as ${stored.status}.\n`, options.json);
+    return;
+  }
+  const leftRunning = decision.leftRunning ?? null;
   const completedAt = nowIso();
   const nextJob = {
     ...job,
@@ -158,7 +224,7 @@ function finishCancel({ workspaceRoot, job, existing, interrupt, pid, identity, 
   };
   // A brokered cancel caused the finish only when its acknowledged interrupt met
   // the worker's own record; neither alone proves it.
-  const kept = commitCancel(workspaceRoot, job, nextJob, existing, { leftRunning, causedByCancel: turnEnded || (kill.attempted === true && kill.delivered === true), log: (line) => appendLogLine(job.logFile, line) });
+  const kept = commitCancel(workspaceRoot, job, nextJob, existing, { leftRunning, causedByCancel: turnEnded || decision.causedByCancel, log: (line) => appendLogLine(job.logFile, line) });
   const common = {
     jobId: job.id,
     title: job.title,
