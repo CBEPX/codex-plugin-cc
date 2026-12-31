@@ -52,7 +52,7 @@ import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 import { isActiveJobStatus } from "./job-status.mjs";
 import { looksLikeVerificationCommand, shorten } from "./render.mjs";
-import { listJobs } from "./state.mjs";
+import { loadStateForUpdate } from "./state.mjs";
 import { reapDeadJobs } from "./tracked-jobs.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
@@ -1442,8 +1442,9 @@ export async function importExternalAgentSession(cwd, options = {}) {
 // Reaped, not raw: a job whose worker is gone — or whose terminal record only
 // reached its job file — is not holding the thread, and its stale index entry
 // would block the resume forever.
+// The strict read: an unreadable index must not make a busy thread look free.
 function assertThreadIsFree(cwd, threadId, excludeJobId = null) {
-  const busy = reapDeadJobs(cwd, listJobs(cwd)).find(
+  const busy = reapDeadJobs(cwd, loadStateForUpdate(cwd).jobs).find(
     (job) =>
       job.id !== excludeJobId &&
       job.threadId === threadId &&

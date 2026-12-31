@@ -6,6 +6,7 @@ import { isActiveJobStatus, isTerminalRecord } from "./job-status.mjs";
 import { getProcessIdentities, getProcessIdentity, isPidAlive, processCommandLine } from "./process.mjs";
 
 import {
+  loadStateForUpdate,
   nowIso,
   readJobFile,
   readStoredJob,
@@ -14,6 +15,7 @@ import {
   resolveJobFile,
   resolveJobLogFile,
   resolveJobPid,
+  STATE_FILE_UNREADABLE_CODE,
   upsertJob,
   withStateLock,
   writeJobFile
@@ -66,7 +68,7 @@ export function appendLogLine(logFile, message) {
   if (!logFile || !normalized) {
     return;
   }
-  fs.appendFileSync(logFile, `[${nowIso()}] ${normalized}\n`, "utf8");
+  fs.appendFileSync(logFile, `[${nowIso()}] ${normalized}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 export function appendLogBlock(logFile, title, body) {
@@ -75,12 +77,12 @@ export function appendLogBlock(logFile, title, body) {
   }
   // Indent lines that otherwise look like a top-level progress entry.
   const text = String(body).trimEnd().replace(/^(?=\[\d{4}-\d{2}-\d{2}T)/gm, " ");
-  fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${text}\n`, "utf8");
+  fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${text}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 export function createJobLogFile(workspaceRoot, jobId, title) {
   const logFile = resolveJobLogFile(workspaceRoot, jobId);
-  fs.writeFileSync(logFile, "", "utf8");
+  fs.writeFileSync(logFile, "", { encoding: "utf8", mode: 0o600 });
   if (title) {
     appendLogLine(logFile, `Starting ${title}.`);
   }
@@ -103,10 +105,12 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
   let lastTurnId = null;
   let lastTransport = null;
   let lastResolved = null;
+  let unsaved = {};
 
   return (event) => {
     const normalized = normalizeProgressEvent(event);
     const patch = { id: jobId };
+    Object.assign(patch, unsaved);
     let changed = false;
 
     if (normalized.phase && normalized.phase !== lastPhase) {
@@ -144,7 +148,17 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       return;
     }
 
-    upsertJob(workspaceRoot, patch);
+    try {
+      upsertJob(workspaceRoot, patch);
+      unsaved = {};
+    } catch (error) {
+      if (error?.code !== STATE_FILE_UNREADABLE_CODE) {
+        throw error;
+      }
+      // Progress must not end the run: the next change writes these fields too.
+      unsaved = patch;
+      process.stderr.write(`[codex] Could not update the progress of job ${jobId}: ${error.message}\n`);
+    }
 
     const jobFile = resolveJobFile(workspaceRoot, jobId);
     if (!fs.existsSync(jobFile)) {
@@ -220,6 +234,7 @@ export async function runTrackedJob(job, runner, options = {}) {
     return null;
   }
 
+  let savedExecution = null;
   try {
     await retryPendingArchive(job.workspaceRoot).catch(() => {});
     const execution = await runner();
@@ -259,6 +274,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         result: execution.payload,
         rendered: execution.rendered
       });
+      savedExecution = execution;
       upsertJob(job.workspaceRoot, {
         ...archive,
         id: job.id,
@@ -287,6 +303,19 @@ export async function runTrackedJob(job, runner, options = {}) {
     return execution;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
+    // The job file already holds the outcome, and the reaper copies it to the
+    // index later: what failed after that write must not replace the result.
+    if (savedExecution) {
+      process.stderr.write(`[codex] Job ${job.id} finished, but its bookkeeping failed: ${errorMessage}\n`);
+      for (const remove of [removeJobPidFile, removeJobRequestFile]) {
+        try {
+          remove(job.workspaceRoot, job.id);
+        } catch (cleanupError) {
+          process.stderr.write(`[codex] Could not clean up after job ${job.id}: ${cleanupError.message}\n`);
+        }
+      }
+      return savedExecution;
+    }
     writeTerminalUnlessCancelled(job.workspaceRoot, job.id, options.logFile ?? job.logFile ?? null, () => {
       const existing = readStoredJob(job.workspaceRoot, job.id) ?? runningRecord;
       const completedAt = nowIso();
@@ -330,6 +359,7 @@ export function markJobDead(workspaceRoot, jobSummary, errorMessage, lockWaitMs 
 }
 
 function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
+  loadStateForUpdate(workspaceRoot); // throws before anything below is deleted
   const stored = readStoredJob(workspaceRoot, jobSummary.id);
   const base = stored ?? jobSummary;
   if (!isActiveJobStatus(base.status)) {

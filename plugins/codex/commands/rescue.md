@@ -1,7 +1,7 @@
 ---
 description: Delegate investigation, an explicit fix request, or follow-up rescue work to the Codex rescue subagent
 argument-hint: "[--background] [--resume|--fresh] [--model <model|spark|astra|sol|luna|terra|mini>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--turn-timeout-ms <ms>] [--config key=value]... [what Codex should investigate, solve, or continue]"
-allowed-tools: Bash(node:*), AskUserQuestion, Agent
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task-resume-candidate --json), Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task *), Bash(node '${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs' result *), AskUserQuestion, Agent
 ---
 
 Delegate the request to Codex through the shared companion runtime. Default is synchronous: the user gets Codex's answer in this turn.

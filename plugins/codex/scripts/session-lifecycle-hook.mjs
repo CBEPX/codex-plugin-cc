@@ -14,7 +14,7 @@ import {
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
-import { loadState, resolveJobPid, resolveStateFile, saveState, STATE_LOCK_TIMEOUT_CODE, withStateLock } from "./lib/state.mjs";
+import { loadStateForUpdate, resolveJobPid, resolveStateFile, saveState, STATE_LOCK_TIMEOUT_CODE, withStateLock } from "./lib/state.mjs";
 import { brokerExclusion, brokerPresence } from "./lib/job-control.mjs";
 import { reapDeadJobs, SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
@@ -122,7 +122,7 @@ export function cleanupSessionJobs(cwd, sessionId, lockWaitMs, remainingMs, deps
   // created between the read and the write — is dropped from the index and its
   // files are pruned with it.
   withStateLock(workspaceRoot, () => {
-    const state = loadState(workspaceRoot);
+    const state = loadStateForUpdate(workspaceRoot);
     const sessionJobs = state.jobs.filter((job) => job.sessionId === sessionId);
     if (sessionJobs.length === 0) {
       return;
@@ -210,7 +210,7 @@ export function cleanupSessionJobs(cwd, sessionId, lockWaitMs, remainingMs, deps
     saveState(workspaceRoot, {
       ...state,
       jobs: state.jobs.filter((job) => job.sessionId !== sessionId || job.background || job.archiveThreadId || kept.has(job.id))
-    });
+    }, state.jobs);
   }, { waitMs: lockWaitMs });
 }
 
@@ -223,11 +223,8 @@ function activeWorkspaceJobs(cwd, lockWaitMs, remainingMs) {
     return [];
   }
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const stateFile = resolveStateFile(workspaceRoot);
-  if (!fs.existsSync(stateFile)) {
-    return [];
-  }
-  const state = loadState(workspaceRoot);
+  // An unreadable index is not an idle workspace: the error keeps the broker running.
+  const state = loadStateForUpdate(workspaceRoot);
   // Reap first: a worker killed outright (SIGKILL, OOM) leaves `running` behind,
   // and trusting that record would keep this broker — and every later session's —
   // alive forever, with the dead job's private payload still on disk.

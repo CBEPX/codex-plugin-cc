@@ -2,7 +2,7 @@
 description: Show active and recent Codex jobs for this repository, including review-gate status
 argument-hint: '[job-id] [--cwd <workspace>] [--wait] [--timeout-ms <ms>] [--all] [--output <new-path>]'
 disable-model-invocation: true
-allowed-tools: Bash(node:*)
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" status *)
 ---
 
 Use `--cwd <workspace>` if the job started in a different workspace.

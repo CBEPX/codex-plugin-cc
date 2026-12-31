@@ -213,7 +213,7 @@ export async function runForegroundCommand(job, runner, options = {}) {
 // lib/broker-lifecycle.mjs:129-141). The child gets a duplicate of the
 // descriptor; the parent's copy is closed at once.
 function spawnDetachedTaskWorker(cwd, jobId, logFile) {
-  const logFd = fs.openSync(logFile, "a");
+  const logFd = fs.openSync(logFile, "a", 0o600);
   let child;
   try {
     child = spawn(process.execPath, [COMPANION_SCRIPT, "task-worker", "--cwd", cwd, "--job-id", jobId], {
@@ -262,11 +262,10 @@ export function enqueueBackgroundJob(cwd, job, request) {
     requestFile,
     request: { ...request, config: redactConfigValues(request.config) }
   };
-  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
-  upsertJob(job.workspaceRoot, queuedRecord);
-
   let child;
   try {
+    writeJobFile(job.workspaceRoot, job.id, queuedRecord);
+    upsertJob(job.workspaceRoot, queuedRecord);
     child = spawnDetachedTaskWorker(cwd, job.id, logFile);
     if (child.pid === undefined) {
       throw new Error("Could not spawn the background Codex worker.");

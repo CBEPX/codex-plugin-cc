@@ -2,13 +2,15 @@ import test from "node:test";
 import fs from "node:fs";
 import path from "node:path";
 import { makeTempDir } from "./helpers.mjs";
-import { readJobFile, resolveJobFile, resolveStateDir, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { readJobFile, resolveJobFile, resolveJobLogFile, resolveJobRequestFile, resolveStateDir, resolveStateFile, STATE_FILE_UNREADABLE_CODE, upsertJob, writeJobFile, writeJobRequestFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { BROKER_ENDPOINT_ENV } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { appendLogBlock, appendLogLine, DEAD_WORKER_MESSAGE, filterJobsForSession, SESSION_ID_ENV } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+import { appendLogBlock, appendLogLine, DEAD_WORKER_MESSAGE, filterJobsForSession, markJobDead, SESSION_ID_ENV } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 import assert from "node:assert/strict";
 
-import { brokerExclusion, brokerPresence, buildStatusSnapshot, readJobProgressPreview, cancelDecision, commitCancel, isWorkerProvedRecord, isWorkerTerminalRecord } from "../plugins/codex/scripts/lib/job-control.mjs";
+import { brokerExclusion, brokerPresence, buildStatusSnapshot, readJobProgressPreview, cancelDecision, commitCancel, isWorkerProvedRecord, isWorkerTerminalRecord, resolveCancelableJob } from "../plugins/codex/scripts/lib/job-control.mjs";
+import { enqueueBackgroundJob } from "../plugins/codex/scripts/commands/shared.mjs";
+import { archiveFinishedJob, ownedArchiveFields, reserveResumedThread } from "../plugins/codex/scripts/lib/thread-archive.mjs";
 import { emitCancelPending, renderCancelPending } from "../plugins/codex/scripts/lib/render.mjs";
 
 const SURVIVORS = [{ pid: 4301, identity: "win32:7" }];
@@ -286,4 +288,67 @@ test("timestamp-looking output inside a logged block is not progress", () => {
   appendLogBlock(log, "Assistant message", "[2030-01-02T03:04:05.000Z] not progress");
   appendLogLine(log, "Completed task.");
   assert.deepEqual(readJobProgressPreview(log), ["Starting task.", "Completed task."]);
+});
+
+// "No jobs" is an answer these act on: cancel would say nothing is running, a
+// resume would treat the thread as free, and the reaper drops the request file.
+test("commands that change jobs stop at an unreadable state.json", () => {
+  const workspace = makeTempDir();
+  const job = { id: "job-1", status: "running", pid: null, threadId: "thr_1" };
+  writeJobFile(workspace, job.id, job);
+  upsertJob(workspace, job);
+  const requestFile = writeJobRequestFile(workspace, job.id, { prompt: "go" });
+  const stateFile = resolveStateFile(workspace);
+  fs.writeFileSync(stateFile, "{ not json", "utf8");
+  const next = { ...job, status: "cancelled", completedAt: "2026-01-01T00:00:00.000Z" };
+
+  for (const [name, action] of Object.entries({
+    cancel: () => resolveCancelableJob(workspace, job.id),
+    resume: () => reserveResumedThread(workspace, "thr_1", null, () => {}),
+    reap: () => markJobDead(workspace, job, "worker exited"),
+    commitCancel: () => commitCancel(workspace, job, next, job, { log: () => {} })
+  })) {
+    assert.throws(action, (error) => error.code === STATE_FILE_UNREADABLE_CODE && error.message.includes(stateFile), name);
+    assert.equal(fs.existsSync(requestFile), true, `${name} keeps the request file`);
+  }
+  assert.equal(fs.readFileSync(stateFile, "utf8"), "{ not json");
+});
+
+test("a background job that cannot be indexed is not started and leaves no private request file", () => {
+  const workspace = makeTempDir();
+  fs.mkdirSync(resolveStateDir(workspace), { recursive: true });
+  fs.writeFileSync(resolveStateFile(workspace), "{ not json", "utf8");
+  assert.throws(
+    () => enqueueBackgroundJob(workspace, { id: "job-1", title: "t", workspaceRoot: workspace }, { prompt: "go", config: { key: "sk-secret" } }),
+    { code: STATE_FILE_UNREADABLE_CODE }
+  );
+  assert.equal(fs.existsSync(resolveJobRequestFile(workspace, "job-1")), false);
+});
+
+test("archiving does not claim a thread when state.json cannot be read", async () => {
+  const workspace = makeTempDir();
+  const job = { id: "job-1", status: "completed", threadId: "thr_1", ...ownedArchiveFields("thr_1") };
+  writeJobFile(workspace, job.id, job);
+  upsertJob(workspace, { id: "job-2", status: "running", threadId: "thr_1" });
+  fs.writeFileSync(resolveStateFile(workspace), "{ not json", "utf8");
+  await assert.rejects(archiveFinishedJob(workspace, job.id), { code: STATE_FILE_UNREADABLE_CODE });
+  assert.deepEqual(readJobFile(resolveJobFile(workspace, job.id)), job);
+});
+
+test("the worker log is owner-only when opening it for the worker creates it", { skip: process.platform === "win32" }, (t) => {
+  const workspace = makeTempDir();
+  const logFile = resolveJobLogFile(workspace, "job-1");
+  const openSync = fs.openSync;
+  t.mock.method(fs, "openSync", (file, ...rest) => {
+    if (file === logFile) fs.rmSync(logFile, { force: true });
+    return openSync(file, ...rest);
+  });
+  const umask = process.umask(0o022);
+  t.after(() => process.umask(umask));
+  // The missing directory makes the spawn fail, so no worker runs.
+  assert.throws(
+    () => enqueueBackgroundJob(path.join(workspace, "missing"), { id: "job-1", title: "t", workspaceRoot: workspace }, { prompt: "go" }),
+    /Could not spawn/
+  );
+  assert.equal(fs.statSync(logFile).mode & 0o777, 0o600);
 });

@@ -3,9 +3,11 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import {
+  deadPid,
   initGitRepo,
   isAlive,
   IS_WIN,
@@ -23,7 +25,7 @@ import {
 } from "./helpers.mjs";
 import { loadBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveStateDir, upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
 
 
 test("session start hook exports the Claude session id, transcript path, and plugin data dir", () => {
@@ -462,6 +464,88 @@ function gateDecisions(env, repo, session, rounds) {
   }
   return { decisions, stderr };
 }
+
+test("stop gate still blocks and leaves state.json alone when the round cannot be recorded", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  initGitRepo(repo);
+  installFakeCodex(binDir);
+  run(process.execPath, [SCRIPT, "setup", "--enable-review-gate"], { cwd: repo, env: buildEnv(binDir) });
+  const stateFile = path.join(resolveStateDir(repo), "state.json");
+  // The review task damages the file as it exits, before the hook counts the round.
+  const preload = path.join(binDir, "damage-state.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+if (process.argv[2] === "task") process.on("exit", () => fs.writeFileSync(${JSON.stringify(stateFile)}, "{ not json"));
+`);
+  const env = buildEnv(binDir, { NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` });
+  const hook = run(process.execPath, [STOP_HOOK], { cwd: repo, env, input: JSON.stringify({ cwd: repo, session_id: "sess-damaged", last_assistant_message: "done" }) });
+  assert.equal(hook.status, 0, hook.stderr);
+  assert.equal(JSON.parse(hook.stdout).decision, "block");
+  assert.ok(hook.stderr.includes(stateFile), hook.stderr);
+  assert.equal(fs.readFileSync(stateFile, "utf8"), "{ not json");
+});
+
+test("stop gate blocks once, then allows with a warning, when no state write succeeds", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  initGitRepo(repo);
+  installFakeCodex(binDir);
+  run(process.execPath, [SCRIPT, "setup", "--enable-review-gate"], { cwd: repo, env: buildEnv(binDir) });
+  // A dead worker's job makes the hook write once more, before it decides anything.
+  upsertJob(repo, { id: "task-dead", status: "running", sessionId: "sess-full", pid: deadPid() });
+  const preload = path.join(binDir, "disk-full.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+if (process.argv[1].endsWith("stop-review-gate-hook.mjs")) {
+  fs.renameSync = () => { throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }); };
+}
+`);
+  const env = buildEnv(binDir, { NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` });
+  const stop = (active, extra = {}) => {
+    const hook = run(process.execPath, [STOP_HOOK], { cwd: repo, env: { ...env, ...extra }, input: JSON.stringify({ cwd: repo, session_id: "sess-full", stop_hook_active: active, last_assistant_message: "done" }) });
+    assert.equal(hook.status, 0, hook.stderr);
+    assert.match(hook.stderr, /ENOSPC/);
+    return JSON.parse(hook.stdout);
+  };
+  const blocked = stop(false);
+  assert.equal(blocked.decision, "block");
+  // Without a saved count the round limit would never be reached.
+  const allowed = stop(true);
+  assert.equal(allowed.decision, undefined);
+  assert.match(allowed.systemMessage, /could not record the review round.*ENOSPC/);
+  assert.match(allowed.systemMessage, /Missing empty-state guard/, "the findings still reach the user");
+  // An explicit "no limit" does not use the count.
+  assert.equal(stop(true, { CODEX_REVIEW_GATE_MAX_ROUNDS: "0" }).decision, "block");
+});
+
+test("stop hook with unusable settings blocks once, then allows with a warning; a missing file means off", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  const stateFile = path.join(resolveStateDir(repo), "state.json");
+  const stop = (active) => {
+    const hook = run(process.execPath, [STOP_HOOK], { cwd: repo, env: process.env, input: JSON.stringify({ cwd: repo, session_id: "sess-unreadable", stop_hook_active: active }) });
+    assert.equal(hook.status, 0, hook.stderr);
+    return hook.stdout.trim() ? JSON.parse(hook.stdout) : null;
+  };
+  assert.equal(stop(false), null);
+  assert.equal(stop(true), null);
+
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  for (const damage of [() => fs.writeFileSync(stateFile, "{ not json"), () => { fs.unlinkSync(stateFile); fs.mkdirSync(stateFile); }]) {
+    damage();
+    const blocked = stop(false);
+    assert.equal(blocked.decision, "block");
+    // Claude is already continuing because of the block: a second one could never resolve.
+    const allowed = stop(true);
+    assert.equal(allowed.decision, undefined);
+    assert.match(allowed.systemMessage, /review gate did not run/);
+    for (const text of [blocked.reason, allowed.systemMessage]) {
+      assert.ok(text.includes(stateFile), text);
+      assert.match(text, /user/);
+      // Resetting the file would switch the gate off, so neither text suggests it.
+      assert.doesNotMatch(text, /move|delete|remove|default settings|disable/i);
+    }
+  }
+});
 
 test("CODEX_REVIEW_GATE_MAX_ROUNDS=0 never stops blocking and =5 allows the sixth stop", () => {
   const repo = makeTempDir();

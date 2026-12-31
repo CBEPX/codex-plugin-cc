@@ -20,10 +20,17 @@ import {
   resolveStateFile,
   retryOnWindows,
   saveState,
+  setConfig,
+  STATE_FILE_UNREADABLE_CODE,
   STATE_LOCK_TIMEOUT_CODE,
+  updateJobPid,
+  upsertJob,
   withStateLock,
+  writeJobFile,
   writeJobRequestFile
 } from "../plugins/codex/scripts/lib/state.mjs";
+import { saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { appendLogLine, createJobLogFile } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
 const STATE_MODULE = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -132,6 +139,28 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
   );
 });
 
+test("the job cap drops finished jobs only: queued and running ones keep their record and files", () => {
+  const workspace = makeTempDir();
+  const at = (minute) => new Date(Date.UTC(2026, 0, 1, 0, minute, 0)).toISOString();
+  // The active jobs are the oldest entries, and more than the cap by themselves.
+  const active = Array.from({ length: 52 }, (_, index) => ({ id: `active-${index}`, status: index % 2 ? "queued" : "running", updatedAt: at(index) }));
+  const finished = Array.from({ length: 51 }, (_, index) => ({ id: `done-${index}`, status: ["completed", "failed", "cancelled"][index % 3], updatedAt: at(100 + index) }));
+  for (const job of [...active, ...finished]) writeJobRequestFile(workspace, job.id, { prompt: "go" });
+  const archiveResume = [{ id: "done-0", threadId: "thr_0", archiveState: "archived" }];
+
+  saveState(workspace, { jobs: [...active, ...finished], archiveResume });
+
+  const saved = JSON.parse(fs.readFileSync(resolveStateFile(workspace), "utf8"));
+  const ids = saved.jobs.map((job) => job.id);
+  assert.deepEqual(ids.filter((id) => id.startsWith("active-")).length, 52);
+  assert.deepEqual(ids.slice(0, 50), Array.from({ length: 50 }, (_, index) => `done-${50 - index}`));
+  // A dropped task stays resumable: its archive pointer is kept apart from the jobs.
+  assert.deepEqual(saved.archiveResume, archiveResume);
+
+  saveState(workspace, saved);
+  for (const job of active) assert.equal(fs.existsSync(resolveJobRequestFile(workspace, job.id)), true, job.id);
+});
+
 test("job request payloads are written owner-only and consumed exactly once", () => {
   const workspace = makeTempDir();
   const payload = { prompt: "go", config: { "http_headers.Authorization": "SECRET" } };
@@ -212,6 +241,89 @@ test("concurrent writers never leave a torn state.json for a reader", async () =
   assert.deepEqual(await writerExit, { code: 0, signal: null }, writerStderr);
   assert.equal(writerStderr, "");
   assert.ok(reads > 100, `expected the reader to race the writer, got ${reads} reads`);
+});
+
+function workspaceWithJob(jobId = "job-a") {
+  const workspace = makeTempDir();
+  const files = [resolveJobFile(workspace, jobId), resolveJobRequestFile(workspace, jobId), resolveJobLogFile(workspace, jobId)];
+  for (const file of files) fs.writeFileSync(file, "{}", "utf8");
+  saveState(workspace, { jobs: [{ id: jobId, status: "completed", logFile: files[2], updatedAt: "2026-03-18T15:00:00.000Z" }] });
+  return { workspace, files, stateFile: resolveStateFile(workspace) };
+}
+
+// The save deletes the files of every job it does not carry over, so a read that
+// failed must never pass for "there are no jobs".
+test("a state read that fails once aborts the update and deletes nothing", (t) => {
+  const { workspace, files, stateFile } = workspaceWithJob();
+  const before = fs.readFileSync(stateFile, "utf8");
+  const readFileSync = fs.readFileSync;
+  let failures = 0;
+  t.mock.method(fs, "readFileSync", (file, ...rest) => {
+    if (file === stateFile && failures === 0) {
+      failures += 1;
+      throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+    }
+    return readFileSync(file, ...rest);
+  });
+
+  assert.throws(
+    () => upsertJob(workspace, { id: "job-b", status: "queued" }),
+    (error) => error.code === STATE_FILE_UNREADABLE_CODE && error.message.includes(stateFile) && error.message.includes("EIO")
+  );
+  t.mock.restoreAll();
+  assert.equal(failures, 1);
+  assert.equal(fs.readFileSync(stateFile, "utf8"), before);
+  for (const file of files) assert.equal(fs.existsSync(file), true, file);
+});
+
+test("an invalid state.json is reported by name and never overwritten", () => {
+  for (const contents of ['{"config":{"auth":"sk-secret"', "", "null", "[]", '{"jobs":{}}']) {
+    const { workspace, files, stateFile } = workspaceWithJob();
+    fs.writeFileSync(stateFile, contents, "utf8");
+    for (const mutate of [
+      () => upsertJob(workspace, { id: "job-b", status: "queued" }),
+      () => setConfig(workspace, "stopReviewGate", true),
+      () => saveState(workspace, { jobs: [] })
+    ]) {
+      assert.throws(
+        mutate,
+        (error) => error.code === STATE_FILE_UNREADABLE_CODE && error.message.includes(stateFile) && !error.message.includes("sk-secret"),
+        contents
+      );
+    }
+    assert.equal(fs.readFileSync(stateFile, "utf8"), contents);
+    for (const file of files) assert.equal(fs.existsSync(file), true, file);
+
+    // The way out the message gives: move the file away and start with no jobs.
+    fs.renameSync(stateFile, `${stateFile}.bad`);
+    upsertJob(workspace, { id: "job-b", status: "queued" });
+    assert.deepEqual(listJobs(workspace).map((job) => job.id), ["job-b"]);
+    for (const file of files) assert.equal(fs.existsSync(file), true, file);
+  }
+});
+
+test("a reader of an invalid state.json sees no jobs and names the file once", (t) => {
+  const { workspace, stateFile } = workspaceWithJob();
+  fs.writeFileSync(stateFile, "{ not json", "utf8");
+  const written = [];
+  t.mock.method(process.stderr, "write", (chunk) => written.push(String(chunk)));
+  assert.deepEqual(listJobs(workspace), []);
+  assert.deepEqual(listJobs(workspace), []);
+  t.mock.restoreAll();
+  assert.equal(written.length, 1, written.join(""));
+  assert.ok(written[0].includes(stateFile));
+});
+
+test("a state write that fails deletes no job files", (t) => {
+  const { workspace, files, stateFile } = workspaceWithJob();
+  const renameSync = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === stateFile) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    return renameSync(from, to);
+  });
+  assert.throws(() => saveState(workspace, { jobs: [] }), /ENOSPC/);
+  t.mock.restoreAll();
+  for (const file of files) assert.equal(fs.existsSync(file), true, file);
 });
 
 const STATE_MODULE_URL = JSON.stringify(pathToFileURL(STATE_MODULE).href);
@@ -861,6 +973,92 @@ test("fallback state root is private to the user and namespaced per plugin root 
   assert.notEqual(a, b);
   assert.ok(a.startsWith(path.join(tmp, `codex-companion-${process.getuid()}`)));
   assert.equal(fs.statSync(path.dirname(a)).mode & 0o077, 0);
+});
+
+const modeOf = (file) => fs.lstatSync(file).mode & 0o777;
+
+// Every file and directory under `dir`, itself included; symlinks are not followed.
+function treeOf(dir) {
+  return [dir, ...fs.readdirSync(dir, { recursive: true }).map((name) => path.join(dir, name))];
+}
+
+function withPluginData(t) {
+  const pluginData = makeTempDir();
+  const umask = process.umask(0o022);
+  process.env.CLAUDE_PLUGIN_DATA = pluginData;
+  t.after(() => {
+    process.umask(umask);
+    delete process.env.CLAUDE_PLUGIN_DATA;
+  });
+  return pluginData;
+}
+
+test("state, job, request, log, pid, lock and broker files are created owner-only", { skip: IS_WIN }, (t) => {
+  const pluginData = withPluginData(t);
+  const workspace = makeTempDir();
+  const job = { id: "job-1", status: "queued" };
+  const logFile = createJobLogFile(workspace, job.id, "a job");
+  writeJobFile(workspace, job.id, job);
+  writeJobRequestFile(workspace, job.id, { prompt: "go" });
+  upsertJob(workspace, job);
+  updateJobPid(workspace, job.id, process.pid);
+  saveBrokerSession(workspace, { endpoint: "unix:/tmp/x.sock", pid: null, pidFile: null, logFile: null, sessionDir: null });
+  const appended = path.join(path.dirname(logFile), "appended.log");
+  appendLogLine(appended, "line");
+  let lockEntries;
+  withStateLock(workspace, () => {
+    lockEntries = treeOf(resolveStateDir(workspace)).map((file) => [file, modeOf(file)]);
+  });
+
+  const files = [...treeOf(path.join(pluginData, "state")).map((file) => [file, modeOf(file)]), ...lockEntries];
+  for (const name of ["state.json", "broker.json", "job-1.json", "job-1.request.json", "job-1.pid", "job-1.log", ".ticket"]) {
+    assert.ok(files.some(([file]) => file.endsWith(name)), `${name} was created`);
+  }
+  for (const [file, mode] of files) {
+    assert.equal(mode & 0o077, 0, `${file} is ${mode.toString(8)}`);
+  }
+});
+
+test("files an earlier version left readable are tightened on the next use, symlinks and other directories are not", { skip: IS_WIN }, (t) => {
+  const pluginData = withPluginData(t);
+  const workspace = makeTempDir();
+  saveState(workspace, { jobs: [{ id: "job-1", status: "completed" }] });
+  writeJobFile(workspace, "job-1", { id: "job-1", status: "completed" });
+  const stateRoot = path.join(pluginData, "state");
+  const jobsDir = path.dirname(resolveJobFile(workspace, "job-1"));
+  fs.writeFileSync(path.join(jobsDir, "job-1.log"), "log");
+  const outside = path.join(makeTempDir(), "outside.txt");
+  fs.writeFileSync(outside, "not ours");
+  fs.symlinkSync(outside, path.join(jobsDir, "link.log"));
+  const hardLinked = path.join(makeTempDir(), "hard.txt");
+  fs.writeFileSync(hardLinked, "not ours");
+  fs.linkSync(hardLinked, path.join(jobsDir, "hard.log"));
+  const loosen = (entries) => {
+    for (const file of entries) if (!fs.lstatSync(file).isSymbolicLink()) fs.chmodSync(file, fs.statSync(file).isDirectory() ? 0o755 : 0o644);
+  };
+  loosen([pluginData, outside, hardLinked, ...treeOf(stateRoot)]);
+
+  // A new process, as a command after an upgrade is; it only reads.
+  const listed = run(process.execPath, ["--input-type=module", "-e", `import { listJobs } from ${STATE_MODULE_URL}; console.log(listJobs(${JSON.stringify(workspace)}).length)`], { env: process.env });
+  assert.equal(listed.stdout.trim(), "1", listed.stderr);
+
+  for (const file of treeOf(stateRoot)) {
+    if (file.endsWith("link.log") || file.endsWith("hard.log")) continue;
+    assert.equal(modeOf(file), fs.statSync(file).isDirectory() ? 0o700 : 0o600, file);
+  }
+  assert.equal(modeOf(outside), 0o644, "a symlink target is not touched");
+  assert.equal(modeOf(hardLinked), 0o644, "a hard-linked file is not touched");
+  assert.equal(modeOf(pluginData), 0o755, "the directory Claude Code owns is not touched");
+
+  // A state root that is itself a symlink leads outside: nothing behind it is changed.
+  const moved = path.join(makeTempDir(), "moved");
+  fs.renameSync(stateRoot, moved);
+  fs.symlinkSync(moved, stateRoot);
+  loosen(treeOf(moved));
+  const again = run(process.execPath, ["--input-type=module", "-e", `import { listJobs } from ${STATE_MODULE_URL}; console.log(listJobs(${JSON.stringify(workspace)}).length)`], { env: process.env });
+  assert.equal(again.stdout.trim(), "1", again.stderr);
+  assert.equal(modeOf(moved), 0o755);
+  assert.equal(modeOf(path.join(moved, path.relative(stateRoot, jobsDir), "job-1.json")), 0o644);
 });
 
 test("fallback state root refuses a pre-existing world-accessible directory", { skip: process.platform === "win32" }, () => {

@@ -2,7 +2,7 @@
 description: Show the stored final output for a finished Codex job in this repository
 argument-hint: '[job-id] [--cwd <workspace>] [--wait] [--timeout-ms <ms>] [--output <new-path>]'
 disable-model-invocation: true
-allowed-tools: Bash(node:*)
+allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" result *)
 ---
 
 Use `--cwd <workspace>` if the job started in a different workspace.
