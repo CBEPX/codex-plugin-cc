@@ -703,6 +703,67 @@ test("recordWorkerPid does not revive the sidecar of a job cancelled during the 
   assert.deepEqual([indexed.status, indexed.pid, indexed.pidIdentity], ["cancelled", null, null]);
 });
 
+test("a finished result survives a state.json read that fails while the index is updated", async (t) => {
+  const workspace = makeTempDir();
+  const stateFile = resolveStateFile(workspace);
+  const readFileSync = fs.readFileSync;
+  let armed = false;
+  const warnings = [];
+  t.mock.method(process.stderr, "write", (text) => warnings.push(String(text)));
+  t.mock.method(fs, "readFileSync", (file, ...rest) => {
+    if (armed && file === stateFile) {
+      armed = false;
+      throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+    }
+    return readFileSync(file, ...rest);
+  });
+  writeJobRequestFile(workspace, "job-done", { prompt: "x" });
+  const execution = await runTrackedJob({ id: "job-done", workspaceRoot: workspace, logFile: null }, async () => {
+    armed = true;
+    return { exitStatus: 0, payload: { ok: true }, rendered: "the answer\n", summary: "done" };
+  });
+  t.mock.restoreAll();
+
+  assert.equal(armed, false, "the read failed");
+  assert.equal(execution.rendered, "the answer\n");
+  const stored = readJobFile(resolveJobFile(workspace, "job-done"));
+  assert.equal(stored.status, "completed");
+  assert.equal(stored.rendered, "the answer\n");
+  assert.match(warnings.join(""), /job-done.*EIO/s);
+  assert.equal(fs.existsSync(resolveJobRequestFile(workspace, "job-done")), false);
+  assert.equal(fs.existsSync(resolveJobPidFile(workspace, "job-done")), false);
+  // The next command that reads the jobs repairs the index from the job file.
+  reapDeadJobs(workspace, listJobs(workspace));
+  assert.equal(listJobs(workspace)[0].status, "completed");
+});
+
+test("a progress update that cannot read state.json does not end the run and is saved with the next one", (t) => {
+  const workspace = makeTempDir();
+  seedJob(workspace, { id: "job-live", status: "running" });
+  const stateFile = resolveStateFile(workspace);
+  const readFileSync = fs.readFileSync;
+  let failures = 0;
+  const warnings = [];
+  t.mock.method(process.stderr, "write", (text) => warnings.push(String(text)));
+  t.mock.method(fs, "readFileSync", (file, ...rest) => {
+    if (file === stateFile && failures === 0) {
+      failures += 1;
+      throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+    }
+    return readFileSync(file, ...rest);
+  });
+  const update = createJobProgressUpdater(workspace, "job-live");
+  update({ message: "Turn started", phase: "starting", threadId: "thr_1", turnId: "turn_1" });
+  assert.equal(readJobFile(resolveJobFile(workspace, "job-live")).threadId, "thr_1");
+  update({ message: "Running", phase: "running" });
+  t.mock.restoreAll();
+
+  assert.equal(failures, 1);
+  assert.match(warnings.join(""), /job-live.*EIO/s);
+  const { threadId, turnId, phase } = listJobs(workspace)[0];
+  assert.deepEqual({ threadId, turnId, phase }, { threadId: "thr_1", turnId: "turn_1", phase: "running" });
+});
+
 // A cancel that landed between the spawn and the worker's start already wrote
 // the terminal record: the worker must not take it over and run the turn.
 test("runTrackedJob refuses a job that is already cancelled and leaves its record alone", async () => {
