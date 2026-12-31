@@ -135,6 +135,28 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
   );
 });
 
+test("the job cap drops finished jobs only: queued and running ones keep their record and files", () => {
+  const workspace = makeTempDir();
+  const at = (minute) => new Date(Date.UTC(2026, 0, 1, 0, minute, 0)).toISOString();
+  // The active jobs are the oldest entries, and more than the cap by themselves.
+  const active = Array.from({ length: 52 }, (_, index) => ({ id: `active-${index}`, status: index % 2 ? "queued" : "running", updatedAt: at(index) }));
+  const finished = Array.from({ length: 51 }, (_, index) => ({ id: `done-${index}`, status: ["completed", "failed", "cancelled"][index % 3], updatedAt: at(100 + index) }));
+  for (const job of [...active, ...finished]) writeJobRequestFile(workspace, job.id, { prompt: "go" });
+  const archiveResume = [{ id: "done-0", threadId: "thr_0", archiveState: "archived" }];
+
+  saveState(workspace, { jobs: [...active, ...finished], archiveResume });
+
+  const saved = JSON.parse(fs.readFileSync(resolveStateFile(workspace), "utf8"));
+  const ids = saved.jobs.map((job) => job.id);
+  assert.deepEqual(ids.filter((id) => id.startsWith("active-")).length, 52);
+  assert.deepEqual(ids.slice(0, 50), Array.from({ length: 50 }, (_, index) => `done-${50 - index}`));
+  // A dropped task stays resumable: its archive pointer is kept apart from the jobs.
+  assert.deepEqual(saved.archiveResume, archiveResume);
+
+  saveState(workspace, saved);
+  for (const job of active) assert.equal(fs.existsSync(resolveJobRequestFile(workspace, job.id)), true, job.id);
+});
+
 test("job request payloads are written owner-only and consumed exactly once", () => {
   const workspace = makeTempDir();
   const payload = { prompt: "go", config: { "http_headers.Authorization": "SECRET" } };

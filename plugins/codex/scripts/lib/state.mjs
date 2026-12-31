@@ -14,7 +14,7 @@ const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
 const SCRIPT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const STATE_FILE_NAME = "state.json";
 const JOBS_DIR_NAME = "jobs";
-const MAX_JOBS = 50;
+const MAX_FINISHED_JOBS = 50;
 
 export function nowIso() {
   return new Date().toISOString();
@@ -232,10 +232,13 @@ export function loadState(cwd) {
   }
 }
 
+// The cap is for finished jobs. An active one still has a worker that reads and
+// writes the files a prune would delete; the reaper finishes those whose worker died.
 function pruneJobs(jobs) {
+  let finished = 0;
   return [...jobs]
     .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
-    .slice(0, MAX_JOBS);
+    .filter((job) => isActiveJobStatus(job.status) || (finished += 1) <= MAX_FINISHED_JOBS);
 }
 
 // Every reader of these files tolerates a corrupt one by falling back to a
