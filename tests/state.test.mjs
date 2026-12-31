@@ -23,10 +23,14 @@ import {
   setConfig,
   STATE_FILE_UNREADABLE_CODE,
   STATE_LOCK_TIMEOUT_CODE,
+  updateJobPid,
   upsertJob,
   withStateLock,
+  writeJobFile,
   writeJobRequestFile
 } from "../plugins/codex/scripts/lib/state.mjs";
+import { saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { appendLogLine, createJobLogFile } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
 const STATE_MODULE = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -969,6 +973,92 @@ test("fallback state root is private to the user and namespaced per plugin root 
   assert.notEqual(a, b);
   assert.ok(a.startsWith(path.join(tmp, `codex-companion-${process.getuid()}`)));
   assert.equal(fs.statSync(path.dirname(a)).mode & 0o077, 0);
+});
+
+const modeOf = (file) => fs.lstatSync(file).mode & 0o777;
+
+// Every file and directory under `dir`, itself included; symlinks are not followed.
+function treeOf(dir) {
+  return [dir, ...fs.readdirSync(dir, { recursive: true }).map((name) => path.join(dir, name))];
+}
+
+function withPluginData(t) {
+  const pluginData = makeTempDir();
+  const umask = process.umask(0o022);
+  process.env.CLAUDE_PLUGIN_DATA = pluginData;
+  t.after(() => {
+    process.umask(umask);
+    delete process.env.CLAUDE_PLUGIN_DATA;
+  });
+  return pluginData;
+}
+
+test("state, job, request, log, pid, lock and broker files are created owner-only", { skip: IS_WIN }, (t) => {
+  const pluginData = withPluginData(t);
+  const workspace = makeTempDir();
+  const job = { id: "job-1", status: "queued" };
+  const logFile = createJobLogFile(workspace, job.id, "a job");
+  writeJobFile(workspace, job.id, job);
+  writeJobRequestFile(workspace, job.id, { prompt: "go" });
+  upsertJob(workspace, job);
+  updateJobPid(workspace, job.id, process.pid);
+  saveBrokerSession(workspace, { endpoint: "unix:/tmp/x.sock", pid: null, pidFile: null, logFile: null, sessionDir: null });
+  const appended = path.join(path.dirname(logFile), "appended.log");
+  appendLogLine(appended, "line");
+  let lockEntries;
+  withStateLock(workspace, () => {
+    lockEntries = treeOf(resolveStateDir(workspace)).map((file) => [file, modeOf(file)]);
+  });
+
+  const files = [...treeOf(path.join(pluginData, "state")).map((file) => [file, modeOf(file)]), ...lockEntries];
+  for (const name of ["state.json", "broker.json", "job-1.json", "job-1.request.json", "job-1.pid", "job-1.log", ".ticket"]) {
+    assert.ok(files.some(([file]) => file.endsWith(name)), `${name} was created`);
+  }
+  for (const [file, mode] of files) {
+    assert.equal(mode & 0o077, 0, `${file} is ${mode.toString(8)}`);
+  }
+});
+
+test("files an earlier version left readable are tightened on the next use, symlinks and other directories are not", { skip: IS_WIN }, (t) => {
+  const pluginData = withPluginData(t);
+  const workspace = makeTempDir();
+  saveState(workspace, { jobs: [{ id: "job-1", status: "completed" }] });
+  writeJobFile(workspace, "job-1", { id: "job-1", status: "completed" });
+  const stateRoot = path.join(pluginData, "state");
+  const jobsDir = path.dirname(resolveJobFile(workspace, "job-1"));
+  fs.writeFileSync(path.join(jobsDir, "job-1.log"), "log");
+  const outside = path.join(makeTempDir(), "outside.txt");
+  fs.writeFileSync(outside, "not ours");
+  fs.symlinkSync(outside, path.join(jobsDir, "link.log"));
+  const hardLinked = path.join(makeTempDir(), "hard.txt");
+  fs.writeFileSync(hardLinked, "not ours");
+  fs.linkSync(hardLinked, path.join(jobsDir, "hard.log"));
+  const loosen = (entries) => {
+    for (const file of entries) if (!fs.lstatSync(file).isSymbolicLink()) fs.chmodSync(file, fs.statSync(file).isDirectory() ? 0o755 : 0o644);
+  };
+  loosen([pluginData, outside, hardLinked, ...treeOf(stateRoot)]);
+
+  // A new process, as a command after an upgrade is; it only reads.
+  const listed = run(process.execPath, ["--input-type=module", "-e", `import { listJobs } from ${STATE_MODULE_URL}; console.log(listJobs(${JSON.stringify(workspace)}).length)`], { env: process.env });
+  assert.equal(listed.stdout.trim(), "1", listed.stderr);
+
+  for (const file of treeOf(stateRoot)) {
+    if (file.endsWith("link.log") || file.endsWith("hard.log")) continue;
+    assert.equal(modeOf(file), fs.statSync(file).isDirectory() ? 0o700 : 0o600, file);
+  }
+  assert.equal(modeOf(outside), 0o644, "a symlink target is not touched");
+  assert.equal(modeOf(hardLinked), 0o644, "a hard-linked file is not touched");
+  assert.equal(modeOf(pluginData), 0o755, "the directory Claude Code owns is not touched");
+
+  // A state root that is itself a symlink leads outside: nothing behind it is changed.
+  const moved = path.join(makeTempDir(), "moved");
+  fs.renameSync(stateRoot, moved);
+  fs.symlinkSync(moved, stateRoot);
+  loosen(treeOf(moved));
+  const again = run(process.execPath, ["--input-type=module", "-e", `import { listJobs } from ${STATE_MODULE_URL}; console.log(listJobs(${JSON.stringify(workspace)}).length)`], { env: process.env });
+  assert.equal(again.stdout.trim(), "1", again.stderr);
+  assert.equal(modeOf(moved), 0o755);
+  assert.equal(modeOf(path.join(moved, path.relative(stateRoot, jobsDir), "job-1.json")), 0o644);
 });
 
 test("fallback state root refuses a pre-existing world-accessible directory", { skip: process.platform === "win32" }, () => {

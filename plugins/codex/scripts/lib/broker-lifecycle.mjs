@@ -127,7 +127,7 @@ export async function sendBrokerShutdown(endpoint, { timeoutMs = SHUTDOWN_HANDSH
 }
 
 export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, env = process.env }) {
-  const logFd = fs.openSync(logFile, "a");
+  const logFd = fs.openSync(logFile, "a", 0o600);
   const child = spawn(process.execPath, [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile], {
     cwd,
     env,
@@ -205,12 +205,12 @@ export function loadBrokerSession(cwd) {
 
 export function saveBrokerSession(cwd, session, { renameImpl = (from, to) => fs.renameSync(from, to), platform = process.platform } = {}) {
   const stateDir = resolveStateDir(cwd);
-  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   // Tmp + rename: a reader sees the old record or the new one, never a truncated
   // file that reads as "no broker" (same pattern as state.mjs).
   const stateFile = resolveBrokerStateFile(cwd);
   const tempFile = `${stateFile}.${process.pid}.tmp`;
-  fs.writeFileSync(tempFile, `${JSON.stringify(session, null, 2)}\n`, "utf8");
+  fs.writeFileSync(tempFile, `${JSON.stringify(session, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   retryOnWindows(() => renameImpl(tempFile, stateFile), ["EPERM", "EBUSY", "EACCES"], { platform });
 }
 

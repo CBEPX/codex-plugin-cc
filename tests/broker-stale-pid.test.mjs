@@ -1050,6 +1050,9 @@ test("ensureBrokerSession kills a live unreachable broker before replacing it (#
     } else {
       assert.ok(session && session.endpoint !== staleEndpoint, "a fresh broker must be spawned");
       assert.equal(loadBrokerSession(workspace)?.endpoint, session.endpoint);
+      for (const file of [session.sessionDir, session.pidFile, session.logFile]) {
+        assert.equal(fs.statSync(file).mode & 0o077, 0, `${file} is owner-only`);
+      }
     }
   } finally {
     if (session?.pid) { try { process.kill(session.pid, "SIGTERM"); } catch {} }

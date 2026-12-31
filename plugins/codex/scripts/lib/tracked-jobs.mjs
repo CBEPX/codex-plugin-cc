@@ -67,7 +67,7 @@ export function appendLogLine(logFile, message) {
   if (!logFile || !normalized) {
     return;
   }
-  fs.appendFileSync(logFile, `[${nowIso()}] ${normalized}\n`, "utf8");
+  fs.appendFileSync(logFile, `[${nowIso()}] ${normalized}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 export function appendLogBlock(logFile, title, body) {
@@ -76,12 +76,12 @@ export function appendLogBlock(logFile, title, body) {
   }
   // Indent lines that otherwise look like a top-level progress entry.
   const text = String(body).trimEnd().replace(/^(?=\[\d{4}-\d{2}-\d{2}T)/gm, " ");
-  fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${text}\n`, "utf8");
+  fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${text}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 export function createJobLogFile(workspaceRoot, jobId, title) {
   const logFile = resolveJobLogFile(workspaceRoot, jobId);
-  fs.writeFileSync(logFile, "", "utf8");
+  fs.writeFileSync(logFile, "", { encoding: "utf8", mode: 0o600 });
   if (title) {
     appendLogLine(logFile, `Starting ${title}.`);
   }

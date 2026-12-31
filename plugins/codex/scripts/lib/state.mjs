@@ -80,6 +80,58 @@ export function resolveFallbackStateRoot({
   return path.join(userDir, pluginHash);
 }
 
+// Removes group and other access through a descriptor, so what was checked is what
+// changes. A symlink does not open, and a file with a second hard link may belong
+// to another directory: both are left alone, as is anything this user cannot open.
+function makeOwnerOnly(entryPath, isExpected) {
+  let fd;
+  try {
+    fd = fs.openSync(entryPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const stats = fs.fstatSync(fd);
+    if (!isExpected(stats)) {
+      return false;
+    }
+    if (stats.mode & 0o077) {
+      fs.fchmodSync(fd, stats.mode & 0o700);
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+  }
+}
+
+const ownerOnlyStateDirs = new Set();
+
+// Earlier versions created these with default modes. New ones are private from
+// creation, so one pass per process over what is already there is enough. It stops
+// at the first directory that is missing or a symlink.
+function tightenStateDir(stateDir) {
+  if (process.platform === "win32" || ownerOnlyStateDirs.has(stateDir)) {
+    return;
+  }
+  ownerOnlyStateDirs.add(stateDir);
+  const isDirectory = (stats) => stats.isDirectory();
+  const isPlainFile = (stats) => stats.isFile() && stats.nlink === 1;
+  if (!makeOwnerOnly(path.dirname(stateDir), isDirectory)) {
+    return;
+  }
+  for (const dir of [stateDir, path.join(stateDir, JOBS_DIR_NAME), path.join(stateDir, LOCK_DIR_NAME)]) {
+    if (!makeOwnerOnly(dir, isDirectory)) {
+      if (dir === stateDir) {
+        return;
+      }
+      continue;
+    }
+    for (const name of fs.readdirSync(dir)) {
+      makeOwnerOnly(path.join(dir, name), isPlainFile);
+    }
+  }
+}
+
 export function resolveStateDir(cwd) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   let canonicalWorkspaceRoot = workspaceRoot;
@@ -94,7 +146,9 @@ export function resolveStateDir(cwd) {
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
   const pluginDataDir = process.env[PLUGIN_DATA_ENV];
   const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : resolveFallbackStateRoot();
-  return path.join(stateRoot, `${slug}-${hash}`);
+  const stateDir = path.join(stateRoot, `${slug}-${hash}`);
+  tightenStateDir(stateDir);
+  return stateDir;
 }
 
 export function resolveStateFile(cwd) {
@@ -106,7 +160,7 @@ export function resolveJobsDir(cwd) {
 }
 
 export function ensureStateDir(cwd) {
-  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true });
+  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true, mode: 0o700 });
 }
 
 export const REDACTED_CONFIG_VALUE = "[redacted]";
@@ -247,10 +301,11 @@ function pruneJobs(jobs) {
 // workspace — that is how a SessionEnd with a live job shut the shared broker.
 // Writing a sibling temp file and renaming it swaps the content in one step:
 // a reader sees either the old file or the new one, never half of either.
-/** @param {import("node:fs").WriteFileOptions} options */
-function writeFileAtomic(filePath, contents, options = "utf8") {
+// The temp file carries its 0600 mode through the rename, so the content is never
+// readable by other accounts, not even briefly.
+function writeFileAtomic(filePath, contents) {
   const tempFile = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tempFile, contents, options);
+  fs.writeFileSync(tempFile, contents, { encoding: "utf8", mode: 0o600 });
   // ponytail: Windows refuses rename over an open reader; bounded retry, no lock
   retryOnWindows(() => fs.renameSync(tempFile, filePath), ["EPERM", "EBUSY", "EACCES"]);
   return filePath;
@@ -448,7 +503,7 @@ function readLockEntries(lockDir, { createMissing = false } = {}) {
     if (error.code !== "ENOENT" || !createMissing) {
       throw error;
     }
-    fs.mkdirSync(lockDir, { recursive: true });
+    fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
     names = fs.readdirSync(lockDir);
   }
 
@@ -477,7 +532,7 @@ function readLockEntries(lockDir, { createMissing = false } = {}) {
 // rename is what makes the entry appear complete or not at all.
 function writeLockEntry(lockDir, name, token, contents) {
   const staged = path.join(lockDir, `${token}.tmp`);
-  fs.writeFileSync(staged, contents, "utf8");
+  fs.writeFileSync(staged, contents, { encoding: "utf8", mode: 0o600 });
   fs.renameSync(staged, path.join(lockDir, name));
 }
 
@@ -549,7 +604,7 @@ function lockTimeoutError(lockDir, blockers, waitMs) {
 function acquireTicket(lockDir, waitMs, getProcessIdentityImpl = getProcessIdentity) {
   // The deadline starts before the self-probe: that probe spends the budget too.
   const deadline = Date.now() + waitMs;
-  fs.mkdirSync(lockDir, { recursive: true });
+  fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
   const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
   const identity = process.platform === "win32" ? null : selfIdentity(getProcessIdentityImpl, waitMs);
   const owner = `${JSON.stringify({ pid: process.pid, startedAt: nowIso(), identity })}\n`;
@@ -837,9 +892,7 @@ export function readJobFile(jobFile) {
       const active = current.status === "queued";
       const migrated = withRedactedRequest(current);
       if (active && !fs.existsSync(requestFile)) {
-        // Same shape and mode as `writeJobRequestFile`: the temp file carries the
-        // 0600 through the rename, so the payload is never world-readable.
-        writeFileAtomic(requestFile, `${JSON.stringify(current.request, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+        writeFileAtomic(requestFile, `${JSON.stringify(current.request, null, 2)}\n`);
         migrated.requestFile = requestFile;
       }
       writeFileAtomic(jobFile, `${JSON.stringify(migrated, null, 2)}\n`);
@@ -927,12 +980,7 @@ export function resolveJobRequestFile(cwd, jobId) {
 }
 
 export function writeJobRequestFile(cwd, jobId, payload) {
-  // The temp file carries the 0600 mode through the rename, so the payload is
-  // never briefly world-readable.
-  return writeFileAtomic(resolveJobRequestFile(cwd, jobId), `${JSON.stringify(payload, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600
-  });
+  return writeFileAtomic(resolveJobRequestFile(cwd, jobId), `${JSON.stringify(payload, null, 2)}\n`);
 }
 
 export function removeJobRequestFile(cwd, jobId) {

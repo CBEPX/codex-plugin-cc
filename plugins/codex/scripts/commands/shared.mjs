@@ -213,7 +213,7 @@ export async function runForegroundCommand(job, runner, options = {}) {
 // lib/broker-lifecycle.mjs:129-141). The child gets a duplicate of the
 // descriptor; the parent's copy is closed at once.
 function spawnDetachedTaskWorker(cwd, jobId, logFile) {
-  const logFd = fs.openSync(logFile, "a");
+  const logFd = fs.openSync(logFile, "a", 0o600);
   let child;
   try {
     child = spawn(process.execPath, [COMPANION_SCRIPT, "task-worker", "--cwd", cwd, "--job-id", jobId], {
