@@ -2,9 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { deadPid as deadPidOf, makeTempDir } from "./helpers.mjs";
+import { deadPid as deadPidOf, makeTempDir, run } from "./helpers.mjs";
 import { loadState, resolveStateDir, resolveStateFile, STATE_FILE_UNREADABLE_CODE, upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
+import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { cleanupSessionJobs, killStepMs } from "../plugins/codex/scripts/session-lifecycle-hook.mjs";
 
 test("killStepMs gives a Windows kill one PowerShell run's worth of budget", () => {
@@ -148,4 +150,19 @@ test("SessionEnd signals no worker and keeps state.json when the file cannot be 
   );
   assert.equal(signalled, 0);
   assert.equal(fs.readFileSync(stateFile, "utf8"), "{ not json");
+});
+
+test("SessionEnd leaves the broker alone when state.json cannot be read", () => {
+  const repo = makeTempDir();
+  upsertJob(repo, { id: "job-1", status: "running", sessionId: "other" });
+  const broker = { endpoint: `unix:${path.join(repo, "gone.sock")}`, sessionDir: null };
+  saveBrokerSession(repo, broker);
+  const stateFile = resolveStateFile(repo);
+  fs.writeFileSync(stateFile, "{ not json", "utf8");
+  const hook = fileURLToPath(new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url));
+  // Without a session id only the check for active workspace jobs reads the file.
+  const result = run(process.execPath, [hook, "SessionEnd"], { cwd: repo, env: process.env, input: JSON.stringify({ cwd: repo }) });
+  assert.equal(result.status, 1, result.stderr);
+  assert.ok(result.stderr.includes(stateFile), result.stderr);
+  assert.deepEqual(loadBrokerSession(repo), broker);
 });

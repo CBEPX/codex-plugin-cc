@@ -18,6 +18,7 @@ import {
   resolveJobPidFile,
   resolveJobRequestFile,
   resolveStateFile,
+  STATE_FILE_UNREADABLE_CODE,
   updateJobPid,
   upsertJob,
   writeJobFile,
@@ -285,6 +286,13 @@ test("updateJobPid records the worker pid without rewriting the job file", () =>
   assert.equal(stored.requestFile, job.requestFile);
   assert.deepEqual(resolveJobPid(workspace, stored), { pid: 424242, identity: null }, "readers must find the pid in the sidecar");
   assert.equal(listJobs(workspace).find((entry) => entry.id === "job-pid").pid, 424242);
+});
+
+test("updateJobPid reports an unreadable state.json instead of dropping the pid", () => {
+  const workspace = makeTempDir();
+  seedQueuedJobWithPayload(workspace, "job-pid");
+  fs.writeFileSync(resolveStateFile(workspace), "{ not json", "utf8");
+  assert.throws(() => updateJobPid(workspace, "job-pid", 424242), { code: STATE_FILE_UNREADABLE_CODE });
 });
 
 // The race the sidecar removes: the worker finishes between the parent's read
