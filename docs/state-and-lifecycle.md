@@ -26,7 +26,8 @@ goes through.
 `state.json` exists but cannot be read, is not valid JSON, or holds no job list. A
 command that would change it stops with this error and exit code 1: it changes
 nothing, because an index taken for empty would delete the files of every job it
-lists. `status` and `result` print the same line on stderr and show no jobs. Repair
+lists. `status` and `result` print the same line on stderr and show no jobs. The stop
+hook blocks the stop, because the file may hold an enabled review gate. Repair
 the file or its permissions, or move it away. Without the file the workspace starts
 with no jobs and default settings; the old files in `jobs/` stay on disk.
 

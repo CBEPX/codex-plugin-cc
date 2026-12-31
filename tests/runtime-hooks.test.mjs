@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import {
+  deadPid,
   initGitRepo,
   isAlive,
   IS_WIN,
@@ -24,7 +25,7 @@ import {
 } from "./helpers.mjs";
 import { loadBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { getProcessIdentity } from "../plugins/codex/scripts/lib/process.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveStateDir, upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
 
 
 test("session start hook exports the Claude session id, transcript path, and plugin data dir", () => {
@@ -482,6 +483,47 @@ if (process.argv[2] === "task") process.on("exit", () => fs.writeFileSync(${JSON
   assert.equal(JSON.parse(hook.stdout).decision, "block");
   assert.ok(hook.stderr.includes(stateFile), hook.stderr);
   assert.equal(fs.readFileSync(stateFile, "utf8"), "{ not json");
+});
+
+test("stop gate still blocks when no state write succeeds", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  initGitRepo(repo);
+  installFakeCodex(binDir);
+  run(process.execPath, [SCRIPT, "setup", "--enable-review-gate"], { cwd: repo, env: buildEnv(binDir) });
+  // A dead worker's job makes the hook write once more, before it decides anything.
+  upsertJob(repo, { id: "task-dead", status: "running", sessionId: "sess-full", pid: deadPid() });
+  const preload = path.join(binDir, "disk-full.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+if (process.argv[1].endsWith("stop-review-gate-hook.mjs")) {
+  fs.renameSync = () => { throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }); };
+}
+`);
+  const env = buildEnv(binDir, { NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` });
+  const hook = run(process.execPath, [STOP_HOOK], { cwd: repo, env, input: JSON.stringify({ cwd: repo, session_id: "sess-full", last_assistant_message: "done" }) });
+  assert.equal(hook.status, 0, hook.stderr);
+  assert.equal(JSON.parse(hook.stdout).decision, "block");
+  assert.match(hook.stderr, /ENOSPC/);
+});
+
+test("stop hook blocks when its settings cannot be read, and only a missing file means off", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  const stateFile = path.join(resolveStateDir(repo), "state.json");
+  const stop = () => run(process.execPath, [STOP_HOOK], { cwd: repo, env: process.env, input: JSON.stringify({ cwd: repo, session_id: "sess-unreadable" }) });
+  const missing = stop();
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.equal(missing.stdout.trim(), "");
+
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  for (const damage of [() => fs.writeFileSync(stateFile, "{ not json"), () => { fs.unlinkSync(stateFile); fs.mkdirSync(stateFile); }]) {
+    damage();
+    const hook = stop();
+    assert.equal(hook.status, 0, hook.stderr);
+    const payload = JSON.parse(hook.stdout || "{}");
+    assert.equal(payload.decision, "block");
+    assert.ok(payload.reason.includes(stateFile), payload.reason);
+  }
 });
 
 test("CODEX_REVIEW_GATE_MAX_ROUNDS=0 never stops blocking and =5 allows the sixth stop", () => {

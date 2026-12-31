@@ -10,7 +10,7 @@ import { getCodexAvailability } from "./lib/codex.mjs";
 import { readHookInput } from "./lib/hook-input.mjs";
 import { isActiveJobStatus } from "./lib/job-status.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
-import { getConfig, listJobs, resolveStateFile, retryOnWindows, STATE_FILE_UNREADABLE_CODE, updateState } from "./lib/state.mjs";
+import { loadStateForUpdate, resolveStateFile, retryOnWindows, updateState } from "./lib/state.mjs";
 import { sortJobsNewestFirst } from "./lib/job-control.mjs";
 import { reapDeadJobs, SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
@@ -57,8 +57,8 @@ function gateSessionId(input) {
   return input.session_id || process.env[SESSION_ID_ENV] || "default";
 }
 
-function readGateRounds(workspaceRoot, sessionId) {
-  const rounds = getConfig(workspaceRoot)[GATE_ROUNDS_CONFIG_KEY];
+function readGateRounds(config, sessionId) {
+  const rounds = config[GATE_ROUNDS_CONFIG_KEY];
   if (!rounds || typeof rounds !== "object") {
     return 0;
   }
@@ -78,11 +78,8 @@ function writeGateRounds(workspaceRoot, sessionId, count) {
       state.config[GATE_ROUNDS_CONFIG_KEY] = next;
     });
   } catch (error) {
-    if (error?.code !== STATE_FILE_UNREADABLE_CODE) {
-      throw error;
-    }
-    // The count is lost, the decision is not: failing here would open the gate.
-    logNote(error.message);
+    // The count is lost, the decision is not: any failure here would open the gate.
+    logNote(`Could not record the review gate round: ${error.message}`);
   }
 }
 
@@ -208,8 +205,8 @@ function runStopReview(cwd, input = {}, config = {}) {
   }
 }
 
-// Read directly, not via getConfig: loadState turns an unreadable or corrupt
-// state file into defaults (gate off), which must not open the gate. Only a
+// Read directly, not via loadState, which turns an unreadable or corrupt
+// state file into defaults (gate off): that must not open the gate. Only a
 // missing file means "never configured"; EACCES on the file or a parent (where
 // existsSync would also say false) keeps the gate closed.
 function gateEnabledForProject() {
@@ -241,9 +238,24 @@ async function main() {
   }
   const cwd = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const config = getConfig(workspaceRoot);
+  let state;
+  try {
+    state = loadStateForUpdate(workspaceRoot);
+  } catch (error) {
+    // The file may hold an enabled gate; only a missing one means "never configured".
+    emitDecision({ decision: "block", reason: `The stop review gate could not read its settings; refusing to fail open. ${error.message}` });
+    return;
+  }
+  const { config } = state;
 
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(reapDeadJobs(workspaceRoot, listJobs(workspaceRoot)), input));
+  let reaped = state.jobs;
+  try {
+    reaped = reapDeadJobs(workspaceRoot, state.jobs);
+  } catch (error) {
+    // The jobs only feed the note below; they must not decide whether the gate runs.
+    logNote(`Could not update the Codex job list: ${error.message}`);
+  }
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(reaped, input));
   const runningJob = jobs.find((job) => isActiveJobStatus(job.status));
   const runningTaskNote = runningJob
     ? `Codex task ${runningJob.id} is still running. Check /codex:status and use /codex:cancel ${runningJob.id} if you want to stop it before ending the session.`
@@ -264,7 +276,7 @@ async function main() {
   const sessionId = gateSessionId(input);
   const maxRounds = getMaxRounds();
   // A fresh user turn (not a gate-induced continuation) starts a new count.
-  const priorRounds = input.stop_hook_active ? readGateRounds(workspaceRoot, sessionId) : 0;
+  const priorRounds = input.stop_hook_active ? readGateRounds(config, sessionId) : 0;
 
   if (maxRounds > 0 && priorRounds >= maxRounds) {
     writeGateRounds(workspaceRoot, sessionId, 0);
