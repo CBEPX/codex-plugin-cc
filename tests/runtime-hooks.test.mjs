@@ -3,6 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import {
@@ -462,6 +463,26 @@ function gateDecisions(env, repo, session, rounds) {
   }
   return { decisions, stderr };
 }
+
+test("stop gate still blocks and leaves state.json alone when the round cannot be recorded", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  initGitRepo(repo);
+  installFakeCodex(binDir);
+  run(process.execPath, [SCRIPT, "setup", "--enable-review-gate"], { cwd: repo, env: buildEnv(binDir) });
+  const stateFile = path.join(resolveStateDir(repo), "state.json");
+  // The review task damages the file as it exits, before the hook counts the round.
+  const preload = path.join(binDir, "damage-state.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+if (process.argv[2] === "task") process.on("exit", () => fs.writeFileSync(${JSON.stringify(stateFile)}, "{ not json"));
+`);
+  const env = buildEnv(binDir, { NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` });
+  const hook = run(process.execPath, [STOP_HOOK], { cwd: repo, env, input: JSON.stringify({ cwd: repo, session_id: "sess-damaged", last_assistant_message: "done" }) });
+  assert.equal(hook.status, 0, hook.stderr);
+  assert.equal(JSON.parse(hook.stdout).decision, "block");
+  assert.ok(hook.stderr.includes(stateFile), hook.stderr);
+  assert.equal(fs.readFileSync(stateFile, "utf8"), "{ not json");
+});
 
 test("CODEX_REVIEW_GATE_MAX_ROUNDS=0 never stops blocking and =5 allows the sixth stop", () => {
   const repo = makeTempDir();

@@ -7,7 +7,7 @@ import { CodexAppServerClient } from "./app-server.mjs";
 import { loadBrokerSession, waitForBrokerEndpoint } from "./broker-lifecycle.mjs";
 import { isActiveJobStatus } from "./job-status.mjs";
 import { isPidAlive } from "./process.mjs";
-import { listJobs, loadState, readStoredJob, updateState, upsertJob, withStateLock, writeJobFile } from "./state.mjs";
+import { listJobs, loadState, loadStateForUpdate, readStoredJob, updateState, upsertJob, withStateLock, writeJobFile } from "./state.mjs";
 
 const ARCHIVE_TIMEOUT_MS = 3000;
 const ARCHIVE_ATTEMPTS = 3;
@@ -60,8 +60,9 @@ export function reserveResumedThread(cwd, threadId, jobId, checkAvailable) {
   return withStateLock(cwd, () => {
     checkAvailable();
     const key = homeKey();
-    const records = listJobs(cwd).filter((job) => job.archiveThreadId === threadId && job.archiveHome === key);
-    const owned = records[0] ?? loadState(cwd).archiveResume?.find((task) => task.archiveThreadId === threadId && task.archiveHome === key);
+    const state = loadStateForUpdate(cwd);
+    const records = state.jobs.filter((job) => job.archiveThreadId === threadId && job.archiveHome === key);
+    const owned = records[0] ?? state.archiveResume?.find((task) => task.archiveThreadId === threadId && task.archiveHome === key);
     if (records.some((job) => job.archivePid && isPidAlive(job.archivePid) !== false)) {
       throw new Error(`Thread ${threadId} is being archived. Retry resume when it finishes.`);
     }
@@ -120,7 +121,7 @@ export async function archiveFinishedJob(cwd, jobId) {
     if (!job || !["completed", "failed"].includes(job.status) || !job.archiveThreadId || job.archiveHome !== homeKey() ||
         job.archiveState !== "pending" || job.archiveAttempts >= ARCHIVE_ATTEMPTS ||
         (job.archivePid && isPidAlive(job.archivePid) !== false)) return null;
-    const related = listJobs(cwd).filter((entry) => entry.id !== jobId &&
+    const related = loadStateForUpdate(cwd).jobs.filter((entry) => entry.id !== jobId &&
       (entry.threadId === job.archiveThreadId || entry.archiveThreadId === job.archiveThreadId));
     if (related.some((entry) => isActiveJobStatus(entry.status) ||
         (entry.archivePid && isPidAlive(entry.archivePid) !== false))) return null;

@@ -6,6 +6,7 @@ import { isActiveJobStatus, isTerminalRecord } from "./job-status.mjs";
 import { getProcessIdentities, getProcessIdentity, isPidAlive, processCommandLine } from "./process.mjs";
 
 import {
+  loadStateForUpdate,
   nowIso,
   readJobFile,
   readStoredJob,
@@ -330,6 +331,7 @@ export function markJobDead(workspaceRoot, jobSummary, errorMessage, lockWaitMs 
 }
 
 function markJobDeadLocked(workspaceRoot, jobSummary, errorMessage) {
+  loadStateForUpdate(workspaceRoot); // throws before anything below is deleted
   const stored = readStoredJob(workspaceRoot, jobSummary.id);
   const base = stored ?? jobSummary;
   if (!isActiveJobStatus(base.status)) {

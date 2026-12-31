@@ -5,7 +5,7 @@ import { loadBrokerSession, resolveBrokerStateFile } from "./broker-lifecycle.mj
 import { getSessionRuntimeStatus } from "./codex.mjs";
 import { isActiveJobStatus, isTerminalRecord } from "./job-status.mjs";
 import { looksLikeVerificationCommand } from "./render.mjs";
-import { getConfig, listJobs, readStoredJob, removeJobPidFile, removeJobRequestFile, upsertJob, withStateLock, writeJobFile } from "./state.mjs";
+import { getConfig, listJobs, loadStateForUpdate, readStoredJob, removeJobPidFile, removeJobRequestFile, upsertJob, withStateLock, writeJobFile } from "./state.mjs";
 import { DEAD_WORKER_MESSAGE, filterJobsForSession, getCurrentSessionId, reapDeadJobs } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -282,7 +282,7 @@ export function resolveResultJob(cwd, reference) {
 
 export function resolveCancelableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reapDeadJobs(workspaceRoot, listJobs(workspaceRoot)));
+  const jobs = sortJobsNewestFirst(reapDeadJobs(workspaceRoot, loadStateForUpdate(workspaceRoot).jobs));
   const activeJobs = jobs.filter((job) => isActiveJobStatus(job.status));
 
   if (reference) {
@@ -334,6 +334,7 @@ export function isWorkerProvedRecord(stored) {
 // and becomes `cancelled` (v1.4.0). Otherwise `null` once written.
 export function commitCancel(workspaceRoot, job, nextJob, existing, { leftRunning, log, causedByCancel = false }) {
   return withStateLock(workspaceRoot, () => {
+    loadStateForUpdate(workspaceRoot); // throws before anything below is deleted
     const stored = readStoredJob(workspaceRoot, job.id);
     const terminal = isTerminalRecord(stored);
     const reaped = terminal && typeof stored.errorMessage === "string" && stored.errorMessage.startsWith(DEAD_WORKER_MESSAGE);

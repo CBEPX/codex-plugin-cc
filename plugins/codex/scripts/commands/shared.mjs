@@ -262,11 +262,10 @@ export function enqueueBackgroundJob(cwd, job, request) {
     requestFile,
     request: { ...request, config: redactConfigValues(request.config) }
   };
-  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
-  upsertJob(job.workspaceRoot, queuedRecord);
-
   let child;
   try {
+    writeJobFile(job.workspaceRoot, job.id, queuedRecord);
+    upsertJob(job.workspaceRoot, queuedRecord);
     child = spawnDetachedTaskWorker(cwd, job.id, logFile);
     if (child.pid === undefined) {
       throw new Error("Could not spawn the background Codex worker.");

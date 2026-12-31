@@ -10,7 +10,7 @@ import { getCodexAvailability } from "./lib/codex.mjs";
 import { readHookInput } from "./lib/hook-input.mjs";
 import { isActiveJobStatus } from "./lib/job-status.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
-import { getConfig, setConfig, listJobs, resolveStateFile, retryOnWindows } from "./lib/state.mjs";
+import { getConfig, listJobs, resolveStateFile, retryOnWindows, STATE_FILE_UNREADABLE_CODE, updateState } from "./lib/state.mjs";
 import { sortJobsNewestFirst } from "./lib/job-control.mjs";
 import { reapDeadJobs, SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
@@ -66,14 +66,24 @@ function readGateRounds(workspaceRoot, sessionId) {
 }
 
 function writeGateRounds(workspaceRoot, sessionId, count) {
-  const current = getConfig(workspaceRoot)[GATE_ROUNDS_CONFIG_KEY];
-  const next = current && typeof current === "object" ? { ...current } : {};
-  if (count > 0) {
-    next[sessionId] = count;
-  } else {
-    delete next[sessionId];
+  try {
+    updateState(workspaceRoot, (state) => {
+      const current = state.config[GATE_ROUNDS_CONFIG_KEY];
+      const next = current && typeof current === "object" ? { ...current } : {};
+      if (count > 0) {
+        next[sessionId] = count;
+      } else {
+        delete next[sessionId];
+      }
+      state.config[GATE_ROUNDS_CONFIG_KEY] = next;
+    });
+  } catch (error) {
+    if (error?.code !== STATE_FILE_UNREADABLE_CODE) {
+      throw error;
+    }
+    // The count is lost, the decision is not: failing here would open the gate.
+    logNote(error.message);
   }
-  setConfig(workspaceRoot, GATE_ROUNDS_CONFIG_KEY, next);
 }
 
 function filterJobsForCurrentSession(jobs, input = {}) {

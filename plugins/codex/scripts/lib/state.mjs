@@ -166,24 +166,68 @@ function migrateStoredConfigValues(cwd, state) {
   return { ...state, jobs: state.jobs.map(withRedactedRequest) };
 }
 
-export function loadState(cwd) {
+// The code of the error a change stops with when `state.json` exists but cannot be used.
+export const STATE_FILE_UNREADABLE_CODE = "CODEX_STATE_FILE_UNREADABLE";
+
+function stateFileError(stateFile, reason) {
+  return Object.assign(
+    new Error(
+      `Cannot use the Codex state file ${stateFile}: ${reason}. It was left unchanged. ` +
+        "Repair the file or its permissions, or move it away to start with an empty job list and default settings."
+    ),
+    { code: STATE_FILE_UNREADABLE_CODE }
+  );
+}
+
+// The read behind every change. Only a missing file is an empty state: taken for
+// one, a failed read would overwrite the index and delete the files of every job in it.
+export function loadStateForUpdate(cwd) {
   const stateFile = resolveStateFile(cwd);
-  if (!fs.existsSync(stateFile)) {
-    return defaultState();
+  let contents;
+  try {
+    contents = retryOnWindows(() => fs.readFileSync(stateFile, "utf8"), ["EPERM", "EBUSY"]);
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      return defaultState();
+    }
+    throw stateFileError(stateFile, `it cannot be read (${error.code ?? error.message})`);
   }
 
+  let parsed;
   try {
-    const parsed = JSON.parse(retryOnWindows(() => fs.readFileSync(stateFile, "utf8"), ["EPERM", "EBUSY"]));
-    return migrateStoredConfigValues(cwd, {
-      ...defaultState(),
-      ...parsed,
-      config: {
-        ...defaultState().config,
-        ...(parsed.config ?? {})
-      },
-      jobs: Array.isArray(parsed.jobs) ? parsed.jobs : []
-    });
+    parsed = JSON.parse(contents);
   } catch {
+    // The parser's text quotes the file, which may hold a --config value.
+    throw stateFileError(stateFile, "it is not valid JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.jobs ?? [])) {
+    throw stateFileError(stateFile, "it does not hold a job list");
+  }
+  return migrateStoredConfigValues(cwd, {
+    ...defaultState(),
+    ...parsed,
+    config: {
+      ...defaultState().config,
+      ...(parsed.config ?? {})
+    },
+    jobs: parsed.jobs ?? []
+  });
+}
+
+// State files this process has already reported, so a polling reader says it once.
+const reportedStateFiles = new Set();
+
+// For readers that only report: a state file that cannot be used reads as empty.
+// Anything that changes jobs or config reads through `loadStateForUpdate`.
+export function loadState(cwd) {
+  try {
+    return loadStateForUpdate(cwd);
+  } catch (error) {
+    const stateFile = resolveStateFile(cwd);
+    if (!reportedStateFiles.has(stateFile)) {
+      reportedStateFiles.add(stateFile);
+      process.stderr.write(`[codex] ${error.message}\n`);
+    }
     return defaultState();
   }
 }
@@ -631,14 +675,13 @@ function withLockDir(lockDir, fn, options = {}) {
 // the read and the write — belong inside the lock. `state` is the caller's
 // snapshot: anything it did not carry over is treated as deleted, which is only
 // safe because no other process can have added to the file since the caller
-// re-read it under this same lock.
-export function saveState(cwd, state) {
-  return withStateLock(cwd, () => saveStateLocked(cwd, state));
+// re-read it under this same lock. A caller that read the file itself passes the
+// jobs it saw as `previousJobs`, so the diff and the snapshot share one read.
+export function saveState(cwd, state, previousJobs = undefined) {
+  return withStateLock(cwd, () => saveStateLocked(cwd, state, previousJobs ?? loadStateForUpdate(cwd).jobs));
 }
 
-function saveStateLocked(cwd, state) {
-  const previousJobs = loadState(cwd).jobs;
-  ensureStateDir(cwd);
+function saveStateLocked(cwd, state, previousJobs) {
   const nextJobs = pruneJobs(state.jobs ?? []);
   const nextState = {
     version: STATE_VERSION,
@@ -650,6 +693,10 @@ function saveStateLocked(cwd, state) {
     jobs: nextJobs
   };
 
+  // Written before anything is deleted: a write that fails must leave the jobs
+  // the old index still lists with their files.
+  writeFileAtomic(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`);
+
   const retainedIds = new Set(nextJobs.map((job) => job.id));
   for (const job of previousJobs) {
     if (retainedIds.has(job.id)) {
@@ -660,8 +707,6 @@ function saveStateLocked(cwd, state) {
     removeFileIfExists(resolveJobPidFile(cwd, job.id));
     removeFileIfExists(job.logFile);
   }
-
-  writeFileAtomic(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`);
   return nextState;
 }
 
@@ -670,9 +715,10 @@ function saveStateLocked(cwd, state) {
 // another process just added — which `saveState` would then delete.
 export function updateState(cwd, mutate) {
   return withStateLock(cwd, () => {
-    const state = loadState(cwd);
+    const state = loadStateForUpdate(cwd);
+    const previousJobs = [...state.jobs];
     mutate(state);
-    return saveStateLocked(cwd, state);
+    return saveStateLocked(cwd, state, previousJobs);
   });
 }
 
@@ -717,7 +763,7 @@ export function updateJobPid(cwd, jobId, pid, identity = null) {
   // `queued` gets the index patch — a worker that already reported `running`
   // wrote its own pid there, the newer one.
   withStateLock(cwd, () => {
-    const indexed = listJobs(cwd).find((job) => job.id === jobId);
+    const indexed = loadStateForUpdate(cwd).jobs.find((job) => job.id === jobId);
     if (!isActiveJobStatus(indexed?.status)) {
       return;
     }

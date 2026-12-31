@@ -21,6 +21,15 @@ job state at once. Fix the permissions on the state directory (or remove the ent
 the error names, once you know no Codex command is using it) and the next command
 goes through.
 
+## "Cannot use the Codex state file …"
+
+`state.json` exists but cannot be read, is not valid JSON, or holds no job list. A
+command that would change it stops with this error and exit code 1: it changes
+nothing, because an index taken for empty would delete the files of every job it
+lists. `status` and `result` print the same line on stderr and show no jobs. Repair
+the file or its permissions, or move it away. Without the file the workspace starts
+with no jobs and default settings; the old files in `jobs/` stay on disk.
+
 ## Code path
 
 `plugins/codex/scripts/lib/state.mjs` (ticket lock, atomic writes), `plugins/codex/scripts/lib/tracked-jobs.mjs` (reaper), `plugins/codex/scripts/lib/read-views.mjs` (bounded views and export), `plugins/codex/scripts/commands/status.mjs` (status and result commands).

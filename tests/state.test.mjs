@@ -20,7 +20,10 @@ import {
   resolveStateFile,
   retryOnWindows,
   saveState,
+  setConfig,
+  STATE_FILE_UNREADABLE_CODE,
   STATE_LOCK_TIMEOUT_CODE,
+  upsertJob,
   withStateLock,
   writeJobRequestFile
 } from "../plugins/codex/scripts/lib/state.mjs";
@@ -212,6 +215,89 @@ test("concurrent writers never leave a torn state.json for a reader", async () =
   assert.deepEqual(await writerExit, { code: 0, signal: null }, writerStderr);
   assert.equal(writerStderr, "");
   assert.ok(reads > 100, `expected the reader to race the writer, got ${reads} reads`);
+});
+
+function workspaceWithJob(jobId = "job-a") {
+  const workspace = makeTempDir();
+  const files = [resolveJobFile(workspace, jobId), resolveJobRequestFile(workspace, jobId), resolveJobLogFile(workspace, jobId)];
+  for (const file of files) fs.writeFileSync(file, "{}", "utf8");
+  saveState(workspace, { jobs: [{ id: jobId, status: "completed", logFile: files[2], updatedAt: "2026-03-18T15:00:00.000Z" }] });
+  return { workspace, files, stateFile: resolveStateFile(workspace) };
+}
+
+// The save deletes the files of every job it does not carry over, so a read that
+// failed must never pass for "there are no jobs".
+test("a state read that fails once aborts the update and deletes nothing", (t) => {
+  const { workspace, files, stateFile } = workspaceWithJob();
+  const before = fs.readFileSync(stateFile, "utf8");
+  const readFileSync = fs.readFileSync;
+  let failures = 0;
+  t.mock.method(fs, "readFileSync", (file, ...rest) => {
+    if (file === stateFile && failures === 0) {
+      failures += 1;
+      throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+    }
+    return readFileSync(file, ...rest);
+  });
+
+  assert.throws(
+    () => upsertJob(workspace, { id: "job-b", status: "queued" }),
+    (error) => error.code === STATE_FILE_UNREADABLE_CODE && error.message.includes(stateFile) && error.message.includes("EIO")
+  );
+  t.mock.restoreAll();
+  assert.equal(failures, 1);
+  assert.equal(fs.readFileSync(stateFile, "utf8"), before);
+  for (const file of files) assert.equal(fs.existsSync(file), true, file);
+});
+
+test("an invalid state.json is reported by name and never overwritten", () => {
+  for (const contents of ['{"config":{"auth":"sk-secret"', "", "null", "[]", '{"jobs":{}}']) {
+    const { workspace, files, stateFile } = workspaceWithJob();
+    fs.writeFileSync(stateFile, contents, "utf8");
+    for (const mutate of [
+      () => upsertJob(workspace, { id: "job-b", status: "queued" }),
+      () => setConfig(workspace, "stopReviewGate", true),
+      () => saveState(workspace, { jobs: [] })
+    ]) {
+      assert.throws(
+        mutate,
+        (error) => error.code === STATE_FILE_UNREADABLE_CODE && error.message.includes(stateFile) && !error.message.includes("sk-secret"),
+        contents
+      );
+    }
+    assert.equal(fs.readFileSync(stateFile, "utf8"), contents);
+    for (const file of files) assert.equal(fs.existsSync(file), true, file);
+
+    // The way out the message gives: move the file away and start with no jobs.
+    fs.renameSync(stateFile, `${stateFile}.bad`);
+    upsertJob(workspace, { id: "job-b", status: "queued" });
+    assert.deepEqual(listJobs(workspace).map((job) => job.id), ["job-b"]);
+    for (const file of files) assert.equal(fs.existsSync(file), true, file);
+  }
+});
+
+test("a reader of an invalid state.json sees no jobs and names the file once", (t) => {
+  const { workspace, stateFile } = workspaceWithJob();
+  fs.writeFileSync(stateFile, "{ not json", "utf8");
+  const written = [];
+  t.mock.method(process.stderr, "write", (chunk) => written.push(String(chunk)));
+  assert.deepEqual(listJobs(workspace), []);
+  assert.deepEqual(listJobs(workspace), []);
+  t.mock.restoreAll();
+  assert.equal(written.length, 1, written.join(""));
+  assert.ok(written[0].includes(stateFile));
+});
+
+test("a state write that fails deletes no job files", (t) => {
+  const { workspace, files, stateFile } = workspaceWithJob();
+  const renameSync = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === stateFile) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    return renameSync(from, to);
+  });
+  assert.throws(() => saveState(workspace, { jobs: [] }), /ENOSPC/);
+  t.mock.restoreAll();
+  for (const file of files) assert.equal(fs.existsSync(file), true, file);
 });
 
 const STATE_MODULE_URL = JSON.stringify(pathToFileURL(STATE_MODULE).href);
