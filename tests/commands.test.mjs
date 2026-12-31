@@ -78,6 +78,44 @@ test("adversarial review command asks, then runs the companion (which detaches -
   assert.match(source, /takes extra focus text after the flags/i);
 });
 
+// An `allowed-tools` rule runs without a question, so `Bash(node:*)` would let text
+// injected into a review run any script. Each rule names the companion and one
+// subcommand; the git rules have no wildcard, because `git diff --output=<file>` writes.
+test("commands pre-approve only their own companion subcommands", () => {
+  const companion = (subcommand) => `Bash(node "\${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" ${subcommand})`;
+  const reviewTools = (subcommand) => [
+    "Read", "Glob", "Grep", companion(`${subcommand} *`),
+    "Bash(git status --short --untracked-files=all)", "Bash(git diff --shortstat --cached)", "Bash(git diff --shortstat)",
+    "AskUserQuestion"
+  ];
+  const expected = {
+    "adversarial-review.md": reviewTools("adversarial-review"),
+    "cancel.md": [companion("cancel *")],
+    "rescue.md": [
+      companion("task-resume-candidate --json"),
+      companion("task *"),
+      // The printed `Re-run:` line quotes the path with single quotes.
+      "Bash(node '${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs' result *)",
+      "AskUserQuestion", "Agent"
+    ],
+    "result.md": [companion("result *")],
+    "review.md": reviewTools("review"),
+    "setup.md": [companion("setup *"), "AskUserQuestion"],
+    "status.md": [companion("status *")],
+    "transfer.md": [companion("transfer *")]
+  };
+  assert.deepEqual(fs.readdirSync(path.join(PLUGIN_ROOT, "commands")).sort(), Object.keys(expected));
+  for (const [file, tools] of Object.entries(expected)) {
+    const source = read(`commands/${file}`);
+    assert.equal(/^allowed-tools: (.*)$/m.exec(source)?.[1], tools.join(", "), file);
+    // Every companion call the command documents starts with a rule it has.
+    const prefixes = tools.filter((tool) => tool.includes("codex-companion")).map((tool) => tool.slice("Bash(".length, -1).replace(/\*$/, ""));
+    const calls = source.split("---\n").slice(2).join("---\n").match(/node "\$\{CLAUDE_PLUGIN_ROOT\}[^\n`]*/g) ?? [];
+    assert.ok(calls.length > 0, file);
+    for (const call of calls) assert.ok(prefixes.some((prefix) => call.startsWith(prefix)), `${file}: ${call}`);
+  }
+});
+
 test("continue is not exposed as a user-facing command", () => {
   const commandFiles = fs.readdirSync(path.join(PLUGIN_ROOT, "commands")).sort();
   assert.deepEqual(commandFiles, [
@@ -99,7 +137,6 @@ test("rescue command absorbs continue semantics", () => {
   const runtimeSkill = read("skills/codex-cli-runtime/SKILL.md");
 
   assert.match(rescue, /show the output verbatim, then add your assessment/i);
-  assert.match(rescue, /allowed-tools:\s*Bash\(node:\*\),\s*AskUserQuestion,\s*Agent/);
   // Regression for #234: `Skill(codex:rescue)` from the main agent recursed
   // because rescue.md named the routing with ambiguous prose ("Route this
   // request to the `codex:codex-rescue` subagent") while running under

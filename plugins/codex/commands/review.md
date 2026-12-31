@@ -2,7 +2,7 @@
 description: Run a Codex code review against local git state
 argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model|spark|astra|sol|luna|terra|mini>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--turn-timeout-ms <ms>] [--config key=value] [focus ...]'
 disable-model-invocation: true
-allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
+allowed-tools: Read, Glob, Grep, Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review *), Bash(git status --short --untracked-files=all), Bash(git diff --shortstat --cached), Bash(git diff --shortstat), AskUserQuestion
 ---
 
 Run a Codex review: the shared built-in reviewer, or the adversarial reviewer when focus text is given.
