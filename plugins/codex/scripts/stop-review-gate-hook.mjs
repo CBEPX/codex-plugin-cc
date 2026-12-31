@@ -65,6 +65,7 @@ function readGateRounds(config, sessionId) {
   return Number(rounds[sessionId]) || 0;
 }
 
+// Returns the error when the count could not be saved.
 function writeGateRounds(workspaceRoot, sessionId, count) {
   try {
     updateState(workspaceRoot, (state) => {
@@ -77,9 +78,11 @@ function writeGateRounds(workspaceRoot, sessionId, count) {
       }
       state.config[GATE_ROUNDS_CONFIG_KEY] = next;
     });
+    return null;
   } catch (error) {
-    // The count is lost, the decision is not: any failure here would open the gate.
+    // Reported, not thrown: a failure here must not skip the caller's decision.
     logNote(`Could not record the review gate round: ${error.message}`);
+    return error;
   }
 }
 
@@ -296,7 +299,15 @@ async function main() {
 
   const review = runStopReview(cwd, input, config);
   if (!review.ok) {
-    writeGateRounds(workspaceRoot, sessionId, priorRounds + 1);
+    const roundError = writeGateRounds(workspaceRoot, sessionId, priorRounds + 1);
+    // Without a saved count the limit is never reached, so block only once.
+    if (roundError && input.stop_hook_active === true && maxRounds > 0) {
+      emitDecision({
+        systemMessage: `The Codex stop review gate allowed this stop without a passed review: it could not record the review round. ${roundError.message} ${review.reason}`
+      });
+      logNote(runningTaskNote);
+      return;
+    }
     emitDecision({
       decision: "block",
       reason: runningTaskNote ? `${runningTaskNote} ${review.reason}` : review.reason

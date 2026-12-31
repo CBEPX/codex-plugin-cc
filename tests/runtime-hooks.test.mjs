@@ -485,7 +485,7 @@ if (process.argv[2] === "task") process.on("exit", () => fs.writeFileSync(${JSON
   assert.equal(fs.readFileSync(stateFile, "utf8"), "{ not json");
 });
 
-test("stop gate still blocks when no state write succeeds", () => {
+test("stop gate blocks once, then allows with a warning, when no state write succeeds", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   initGitRepo(repo);
@@ -500,10 +500,21 @@ if (process.argv[1].endsWith("stop-review-gate-hook.mjs")) {
 }
 `);
   const env = buildEnv(binDir, { NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` });
-  const hook = run(process.execPath, [STOP_HOOK], { cwd: repo, env, input: JSON.stringify({ cwd: repo, session_id: "sess-full", last_assistant_message: "done" }) });
-  assert.equal(hook.status, 0, hook.stderr);
-  assert.equal(JSON.parse(hook.stdout).decision, "block");
-  assert.match(hook.stderr, /ENOSPC/);
+  const stop = (active, extra = {}) => {
+    const hook = run(process.execPath, [STOP_HOOK], { cwd: repo, env: { ...env, ...extra }, input: JSON.stringify({ cwd: repo, session_id: "sess-full", stop_hook_active: active, last_assistant_message: "done" }) });
+    assert.equal(hook.status, 0, hook.stderr);
+    assert.match(hook.stderr, /ENOSPC/);
+    return JSON.parse(hook.stdout);
+  };
+  const blocked = stop(false);
+  assert.equal(blocked.decision, "block");
+  // Without a saved count the round limit would never be reached.
+  const allowed = stop(true);
+  assert.equal(allowed.decision, undefined);
+  assert.match(allowed.systemMessage, /could not record the review round.*ENOSPC/);
+  assert.match(allowed.systemMessage, /Missing empty-state guard/, "the findings still reach the user");
+  // An explicit "no limit" does not use the count.
+  assert.equal(stop(true, { CODEX_REVIEW_GATE_MAX_ROUNDS: "0" }).decision, "block");
 });
 
 test("stop hook with unusable settings blocks once, then allows with a warning; a missing file means off", () => {
