@@ -506,23 +506,33 @@ if (process.argv[1].endsWith("stop-review-gate-hook.mjs")) {
   assert.match(hook.stderr, /ENOSPC/);
 });
 
-test("stop hook blocks when its settings cannot be read, and only a missing file means off", () => {
+test("stop hook with unusable settings blocks once, then allows with a warning; a missing file means off", () => {
   const repo = makeTempDir();
   initGitRepo(repo);
   const stateFile = path.join(resolveStateDir(repo), "state.json");
-  const stop = () => run(process.execPath, [STOP_HOOK], { cwd: repo, env: process.env, input: JSON.stringify({ cwd: repo, session_id: "sess-unreadable" }) });
-  const missing = stop();
-  assert.equal(missing.status, 0, missing.stderr);
-  assert.equal(missing.stdout.trim(), "");
+  const stop = (active) => {
+    const hook = run(process.execPath, [STOP_HOOK], { cwd: repo, env: process.env, input: JSON.stringify({ cwd: repo, session_id: "sess-unreadable", stop_hook_active: active }) });
+    assert.equal(hook.status, 0, hook.stderr);
+    return hook.stdout.trim() ? JSON.parse(hook.stdout) : null;
+  };
+  assert.equal(stop(false), null);
+  assert.equal(stop(true), null);
 
   fs.mkdirSync(path.dirname(stateFile), { recursive: true });
   for (const damage of [() => fs.writeFileSync(stateFile, "{ not json"), () => { fs.unlinkSync(stateFile); fs.mkdirSync(stateFile); }]) {
     damage();
-    const hook = stop();
-    assert.equal(hook.status, 0, hook.stderr);
-    const payload = JSON.parse(hook.stdout || "{}");
-    assert.equal(payload.decision, "block");
-    assert.ok(payload.reason.includes(stateFile), payload.reason);
+    const blocked = stop(false);
+    assert.equal(blocked.decision, "block");
+    // Claude is already continuing because of the block: a second one could never resolve.
+    const allowed = stop(true);
+    assert.equal(allowed.decision, undefined);
+    assert.match(allowed.systemMessage, /review gate did not run/);
+    for (const text of [blocked.reason, allowed.systemMessage]) {
+      assert.ok(text.includes(stateFile), text);
+      assert.match(text, /user/);
+      // Resetting the file would switch the gate off, so neither text suggests it.
+      assert.doesNotMatch(text, /move|delete|remove|default settings|disable/i);
+    }
   }
 });
 

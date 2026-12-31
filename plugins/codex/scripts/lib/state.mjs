@@ -223,11 +223,13 @@ function migrateStoredConfigValues(cwd, state) {
 // The code of the error a change stops with when `state.json` exists but cannot be used.
 export const STATE_FILE_UNREADABLE_CODE = "CODEX_STATE_FILE_UNREADABLE";
 
+// Claude reads this text too, so it leaves the reset (which also switches an enabled
+// review gate off) to docs/state-and-lifecycle.md.
 function stateFileError(stateFile, reason) {
   return Object.assign(
     new Error(
       `Cannot use the Codex state file ${stateFile}: ${reason}. It was left unchanged. ` +
-        "Repair the file or its permissions, or move it away to start with an empty job list and default settings."
+        "The user has to repair the file or its permissions."
     ),
     { code: STATE_FILE_UNREADABLE_CODE }
   );

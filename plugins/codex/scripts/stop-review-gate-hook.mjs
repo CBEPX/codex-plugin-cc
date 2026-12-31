@@ -243,7 +243,13 @@ async function main() {
     state = loadStateForUpdate(workspaceRoot);
   } catch (error) {
     // The file may hold an enabled gate; only a missing one means "never configured".
-    emitDecision({ decision: "block", reason: `The stop review gate could not read its settings; refusing to fail open. ${error.message}` });
+    // One block per turn: a repeat could not resolve it and would trap the session,
+    // also where the gate was never enabled.
+    emitDecision(
+      input.stop_hook_active === true
+        ? { systemMessage: `The Codex stop review gate did not run: it could not read its settings. ${error.message}` }
+        : { decision: "block", reason: `The Codex stop review gate could not read its settings. Tell the user about this problem: ${error.message}` }
+    );
     return;
   }
   const { config } = state;
