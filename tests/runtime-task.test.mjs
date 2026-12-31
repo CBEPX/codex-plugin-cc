@@ -1170,6 +1170,38 @@ test("a resume refuses to start a second turn on a thread another job is still u
   assert.equal(fakeState.lastTurnStart.prompt, "follow up");
 });
 
+test("a resume stops when the busy check cannot read state.json, even once", () => {
+  const repo = seededRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const env = { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "sess-current" };
+  const first = run(process.execPath, [SCRIPT, "task", "first"], { cwd: repo, env });
+  assert.equal(first.status, 0, first.stderr);
+  upsertJob(repo, { id: "task-other-running", status: "running", jobClass: "task", sessionId: "sess-other", threadId: "thr_1" });
+
+  // Only the read of the busy check fails; the strict read after it succeeds.
+  const preload = path.join(binDir, "fail-busy-check.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+const readFileSync = fs.readFileSync;
+let failed = false;
+fs.readFileSync = (file, ...rest) => {
+  if (!failed && String(file).endsWith("state.json") && new Error().stack.includes("assertThreadIsFree")) {
+    failed = true;
+    throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+  }
+  return readFileSync(file, ...rest);
+};
+`);
+  const resumed = run(process.execPath, [SCRIPT, "task", "--resume-last", "follow up"], {
+    cwd: repo,
+    env: { ...env, NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` }
+  });
+  assert.notEqual(resumed.status, 0, "the thread must not look free");
+  assert.match(resumed.stderr, /Cannot use the Codex state file .*EIO/);
+  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(fakeState.lastTurnStart.prompt, "first", "no second turn on the busy thread");
+});
+
 // The crash window between a worker's terminal `writeJobFile` and its
 // `upsertJob`: the job file is terminal, the index still says running. The
 // reaper handed the terminal file back to its caller but left the index alone,
